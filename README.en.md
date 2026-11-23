@@ -1,0 +1,104 @@
+# CW Simple IC-9700
+
+[日本語](README.md)
+
+### [⬇ Download (latest exe)](https://github.com/nqf18003/cw-simple-ic9700/releases/latest)
+On that page, click `CW_Simple_IC9700.exe` under **Assets**.
+
+An unofficial Windows program that connects to an Icom **IC-9700** over USB (CI-V) and puts only the controls you use most in CW operation on the PC screen.
+It is the IC-9700 sibling of [CW Simple FTDX10](https://github.com/nqf18003/cw-simple-ftdx10). The screen can be switched between Japanese and English.
+
+![Screen (English)](screenshot_en.png)
+
+## Features
+- **Power ON / OFF**: the top-left button turns the radio on or off. After power-on it connects automatically.
+  Power-off asks for confirmation. The button is green while connected and gray otherwise.
+  If you close the program while connected, it asks whether to turn the radio off too.
+  If you switch the radio off with its own power switch, the program notices the silence and disconnects.
+- **Frequency knob**: turn the big knob to change the frequency. The step is the radio's tuning step (TS) or 10 Hz.
+  The status area shows both the transmit frequency (dial) and the receive frequency (including the RIT shift).
+- **RIT**: a slider shifts the receive frequency by ±500 Hz (10 Hz steps), with an RIT ON/OFF button.
+  The IC-9700 has no ΔTX (transmit-only shift), so the receive frequency is shifted. Changes made on the radio are followed.
+- **CW speed** (6–48 WPM), **break-in** (OFF / SEMI / FULL) and **key type** (straight / bug / paddle)
+- **RF power**: a slider (% and W) plus W buttons. Choose the maximum output under "Model" (50 W / 20 W (IC-9700S) / 100 W (export version));
+  the W values follow the maximum output of each band (144 / 430 / 1200 MHz).
+- **Filter**: filter width (WIDTH).
+- **Relay for logging software**: with com0com (virtual COM ports), a logger such as CTESTWIN can use the same radio through this program (see below).
+
+Use the radio itself for band and mode changes (the program is kept minimal on purpose).
+
+## Requirements
+- Windows 10 / 11
+- Icom IC-9700
+- A USB cable (rear [USB] port of the radio to the PC)
+- The Icom USB driver (from Icom's website)
+
+## How to use
+1. Download `CW_Simple_IC9700.exe` from the [latest release](https://github.com/nqf18003/cw-simple-ic9700/releases/latest).
+2. Double-click it. No installation is needed.
+   - The first time, Windows may show "**Windows protected your PC**" (SmartScreen) because the exe is not signed.
+     Click "**More info**", then "**Run anyway**".
+3. The radio's CI-V settings (MENU → SET → Connectors → CI-V) can stay at their defaults
+   (CI-V address **A2**, CI-V USB Port "Unlink from [REMOTE]", baud rate "Auto", echo back OFF).
+4. Under "COM port", choose the **lower-numbered** of the IC-9700's two COM ports
+   (the higher one does not accept CI-V commands; if you pick it, the program tells you and disconnects).
+5. Press "Connect".
+   - If the radio is off, press "**Power ON**" at the top left. The radio turns on and the program connects when it is ready.
+   - "**Power OFF**" turns the radio off after confirmation. "Disconnect" alone does not turn the radio off.
+6. The top-right button ("English" / "日本語") switches the language.
+
+"Demo" lets you try the screen without a radio.
+
+## Relay for logging software (optional)
+A COM port can be opened by only one program, so to use a logger (such as CTESTWIN) at the same time,
+this program sits in between and passes the logger's commands to the radio.
+
+```
+IC-9700 ──USB── this program ──COM22⇔COM23 (com0com)── logger
+```
+
+1. **Install com0com** (once)
+   1. Download **com0com-2.2.2.0-x64-fre-signed.zip** from https://sourceforge.net/projects/com0com/files/com0com/2.2.2.0/ .
+      - Choose the file with **signed** in its name.
+      - The newer 3.0.0.0 may fail on Windows 11 with "Code 52 (cannot verify the digital signature)". Use 2.2.2.0 in that case.
+   2. Unzip it, right-click the setup exe and choose "Run as administrator".
+   3. Make a pair of virtual COM ports. Right-click the Start button → "Terminal (Admin)", then run these two lines one at a time
+      (any unused numbers are fine):
+      ```powershell
+      cd "C:\Program Files (x86)\com0com"
+      .\setupc.exe install PortName=COM22 PortName=COM23
+      ```
+   - Do not change your PC's security settings (test signing, Secure Boot, etc.).
+2. **This program**: choose **COM22** next to "Relay", tick "Relay" and connect.
+   "Relaying" appears in green. From then on, relaying starts automatically when you connect.
+3. **Logger**: radio **IC-9700** (CI-V address A2), COM port **COM23**.
+
+- Start and connect this program before the logger.
+- To relay another radio as well (e.g. CW Simple FTDX10), use a separate pair for each radio (e.g. FTDX10 on COM20⇔COM21, IC-9700 on COM22⇔COM23).
+  Two radios on the same COM port in the logger will not work.
+
+## Where data goes
+- Settings (COM port, baud rate, language, model, relay) are saved in `cw_simple_ic9700_settings.json` next to the exe.
+- The program talks only to the radio over USB (and to the virtual COM port when relaying). Nothing is sent to the internet.
+
+## Run from source / build the exe
+Python 3 is required.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pyserial pyinstaller
+.\.venv\Scripts\python.exe cw_simple_ic9700.py --selftest
+.\.venv\Scripts\python.exe cw_simple_ic9700.py
+.\.venv\Scripts\pyinstaller.exe --noconfirm --onefile --windowed --icon icon.ico --name CW_Simple_IC9700 cw_simple_ic9700.py
+```
+
+`--selftest` runs a self-test against a fake IC-9700 (no radio needed).
+
+## Notes
+- This is an unofficial program made by an individual and is not affiliated with Icom.
+- Use it at your own risk. Check the frequency on the radio before transmitting.
+- "Power ON" works only when the radio's USB COM port is available while the radio is off.
+- The program and its documentation were written mostly by AI (Anthropic's Claude).
+
+## License
+MIT License ([LICENSE](LICENSE))
