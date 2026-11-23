@@ -17,7 +17,7 @@ It is the IC-9700 sibling of [CW Simple FTDX10](https://github.com/nqf18003/cw-s
   If you switch the radio off with its own power switch, the program notices the silence and disconnects.
 - **Frequency knob**: turn the big knob to change the frequency. The step is the radio's tuning step (TS) or 10 Hz.
   The status area shows both the transmit frequency (dial) and the receive frequency (including the RIT shift).
-- **RIT**: a slider shifts the receive frequency by ±500 Hz (10 Hz steps), with an RIT ON/OFF button.
+- **RIT**: a slider shifts the receive frequency by ±100 Hz (10 Hz steps), or ±1000 Hz (100 Hz steps) with "×10" ticked, with an RIT ON/OFF button.
   The IC-9700 has no ΔTX (transmit-only shift), so the receive frequency is shifted. Changes made on the radio are followed.
 - **CW speed** (6–48 WPM), **break-in** (OFF / SEMI / FULL) and **key type** (straight / bug / paddle)
 - **RF power**: a slider (% and W) plus W buttons. Choose the maximum output under "Model" (50 W / 20 W (IC-9700S) / 100 W (export version));

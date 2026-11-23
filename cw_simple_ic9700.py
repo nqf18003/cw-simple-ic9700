@@ -34,7 +34,7 @@ try:
 except ImportError:  # selftest・デモだけなら無くても動く
     serial = None
 
-VERSION = "0.4.4"
+VERSION = "0.4.6"
 RADIO_ADDR = 0xA2   # IC-9700 の CI-V アドレス（初期値 A2h）
 CTRL_ADDR = 0xE0    # こちらのアドレス
 POLL_MS = 250       # いつもの読み出しの間隔
@@ -43,7 +43,8 @@ BAUDS = [115200, 57600, 38400, 19200, 9600, 4800]
 TS_TABLE = [0, 100, 500, 1000, 5000, 6250, 10000, 12500, 20000, 25000, 50000, 100000]
 FINE_HZ = 10        # TS OFF のときの 1 目盛り（本体は 10 Hz。ファインチューニング ON なら 1 Hz だが CI-V で読めない）
 DEG_PER_STEP = 10   # つまみ 10° で 1 目盛り
-RIT_MAX = 500       # RIT のスライダーの端（Hz）。10 Hz ごと
+RIT_MAX = 100       # RIT のスライダーの端（Hz）。10 Hz ごと。「×10」に印を付けると ±1000 Hz・100 Hz ごと
+                    # （0.4.5 で ±1000 Hz にしたが、0.4.6 で CW最小限 FTDX10 と同じ ×10 の形にした。ユーザーの希望）
 # 電源を入れる命令（18 01）の前に付ける FE の数（IC-9700 CI-V 説明書: 速さごとに決まっている。115200 bps なら 119 個）
 POWER_ON_FE = {115200: 119, 57600: 59, 38400: 40, 19200: 20, 9600: 9, 4800: 5}
 POWER_ON_WAIT = 15  # 電源を入れてから、立ち上がって返事をするまで待つ最長（秒）
@@ -106,6 +107,7 @@ TEXTS = {
     "sec_rit": ("RIT（受信だけずらす。スライダーから手を離すと送ります）", "RIT (receive only; sent when you release the slider)"),
     "rit_note": ("IC-9700は送信だけはずらせないので、受信をずらします。無線機で変えると、ここも合わせて変わります",
                  "The IC-9700 cannot shift only the transmit frequency, so this shifts the receive frequency. Changes on the radio are followed here."),
+    "x10": ("×10（±1000 Hz）", "×10 (±1000 Hz)"),
     "sec_cwpwr": ("CW・送信パワー", "CW / RF power"),
     "speed": ("CW スピード  {v}", "CW speed  {v}"),
     "bk": ("ブレークイン", "Break-in"),
@@ -976,6 +978,7 @@ class App(tk.Tk):
     def save_settings(self):
         data = {"port": self.port_var.get().split(" ")[0], "baud": int(self.baud_var.get()),
                 "lang": self.lang, "model": self.model,
+                "x10": bool(self.x10_var.get()),
                 "relay_on": bool(self.relay_on_var.get()), "relay_port": self.relay_port_var.get().split(" ")[0]}
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
@@ -1176,13 +1179,12 @@ class App(tk.Tk):
         self.rit_val.pack(side="left")
         self.rit_btn = tk.Button(row, width=8, font=("Yu Gothic UI", 11, "bold"), command=self.press_rit)
         self.rit_btn.pack(side="left", padx=10)
+        self.x10_var = tk.BooleanVar(value=bool(self.settings.get("x10", False)))
+        self.tw(ttk.Checkbutton(row, variable=self.x10_var, command=self.toggle_x10), "x10").pack(side="left", padx=6)
+        # 目盛りの数字は Scale 自身に書かせる（自分で並べると、0 が真ん中からずれた。0.4.5）
         self.rit_scale = self.make_scale(rf, -RIT_MAX, RIT_MAX, 10, self.rit_moved, self.rit_pressed, self.rit_released, length=420)
         self.rit_scale.pack(fill="x", padx=8)
-        ticks = ttk.Frame(rf)
-        ticks.pack(fill="x", padx=8)
-        for i, v in enumerate((-500, -250, 0, 250, 500)):
-            ttk.Label(ticks, text=str(v), foreground="#666").grid(row=0, column=i, sticky="ew")
-            ticks.columnconfigure(i, weight=1)
+        self.set_rit_range()
         self.tw(ttk.Label(rf, foreground="#666", wraplength=430, justify="left"), "rit_note").pack(anchor="w", padx=8, pady=(2, 6))
 
         # 状態とつまみ
@@ -1645,6 +1647,11 @@ class App(tk.Tk):
             hz = bytes_to_offset(f[6:9])
             if not self.rit_busy and now() - self.offset_sent >= 1.5 and hz != self.offset_hz:
                 self.offset_hz = hz
+                want = abs(hz) > RIT_MAX   # 無線機で ±100 Hz を超えたら ×10 の目盛りにする（FTDX10 版と同じ）
+                if want != bool(self.x10_var.get()):
+                    self.x10_var.set(want)
+                    self.set_rit_range()
+                    self.save_settings()
                 self.show_rit()
         elif c == 0x21 and f[5] == 0x01 and n >= 8:
             on = f[6] == 0x01
@@ -1714,7 +1721,8 @@ class App(tk.Tk):
         self.enable(self.rit_btn, on)
         self.enable(self.rit_scale, on)
         if not self.rit_busy:
-            self.rit_scale.set(max(-RIT_MAX, min(RIT_MAX, self.offset_hz)))
+            m = self.rit_max()
+            self.rit_scale.set(max(-m, min(m, self.offset_hz)))
         self.show_rx_freq()
 
     def show_rx_freq(self, off=None):
@@ -1861,6 +1869,33 @@ class App(tk.Tk):
         self.offset_sent = now()
         self.show_rit()
         self.cmd(civ(0x21, 0x01, 0x01 if self.rit_on else 0x00))
+
+    def rit_max(self):
+        return RIT_MAX * 10 if self.x10_var.get() else RIT_MAX
+
+    def rit_step(self):
+        return 100 if self.x10_var.get() else 10
+
+    def set_rit_range(self):
+        m = self.rit_max()
+        self.rit_scale.config(from_=-m, to=m, resolution=self.rit_step(), tickinterval=m // 2)
+
+    def toggle_x10(self):
+        """×10 を切り替えたら、ずれの量も 10 倍（または 1/10）にする（CW最小限 FTDX10 と同じ）。"""
+        self.set_rit_range()
+        self.save_settings()
+        v = self.offset_hz * 10 if self.x10_var.get() else self.offset_hz / 10
+        m, step = self.rit_max(), self.rit_step()
+        v = max(-m, min(m, int(round(v / step)) * step))
+        if v == self.offset_hz or not self.link:
+            if not self.link:
+                self.offset_hz = v
+            self.show_rit()
+            return
+        self.offset_hz = v
+        self.offset_sent = now()
+        self.show_rit()
+        self.cmd(civ(0x21, 0x00, *offset_to_bytes(v)))
 
     def rit_pressed(self):
         if self.link:
@@ -2059,10 +2094,19 @@ def selftest():
     # RIT
     app.press_rit()
     app.rit_busy = True
-    app.rit_scale.set(-120)
+    app.x10_var.set(False)
+    app.set_rit_range()
+    app.rit_scale.set(-80)
     app.rit_released()
-    wait_until(lambda: fake.rit == 1 and bytes_to_offset(fake.off) == -120, 3, "RIT")
-    assert app.rx_lbl.cget("text") == fmt_freq(app.cur_hz - 120) + " Hz", app.rx_lbl.cget("text")
+    wait_until(lambda: fake.rit == 1 and bytes_to_offset(fake.off) == -80, 3, "RIT")
+    assert app.rx_lbl.cget("text") == fmt_freq(app.cur_hz - 80) + " Hz", app.rx_lbl.cget("text")
+    app.x10_var.set(True)   # ×10: -80 → -800
+    app.toggle_x10()
+    wait_until(lambda: bytes_to_offset(fake.off) == -800, 3, "RIT x10")
+    assert int(app.rit_scale.cget("to")) == 1000 and int(app.rit_scale.get()) == -800
+    app.x10_var.set(False)  # 戻すと -80
+    app.toggle_x10()
+    wait_until(lambda: bytes_to_offset(fake.off) == -80, 3, "RIT x1")
     # キーの種類
     app.send_cw("key", 1)
     wait_until(lambda: fake.key == 1, 3, "key type")
@@ -2070,6 +2114,7 @@ def selftest():
     wait_until(lambda: app.cw["key"] == 0, 4, "radio key type")
     fake.off = offset_to_bytes(250)
     wait_until(lambda: app.offset_hz == 250, 4, "radio RIT")
+    assert app.x10_var.get() and int(app.rit_scale.get()) in (200, 300), ("radio RIT > 100 Hz → ×10", app.x10_var.get(), app.rit_scale.get())
     assert app.rx_lbl.cget("text") == fmt_freq(app.cur_hz + 250) + " Hz" and "+250" in app.rit_info.cget("text")
     app.on_knob(1)   # ダイヤルを回すと受信（RIT 込み）も動く
     assert app.rx_lbl.cget("text") == fmt_freq(app.cur_hz + 250) + " Hz"
