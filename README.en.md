@@ -102,3 +102,5 @@ python -m venv .venv
 
 ## License
 MIT License ([LICENSE](LICENSE))
+
+Copyright notices and licenses of the components included in the exe (Python, pyserial, etc.) are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).

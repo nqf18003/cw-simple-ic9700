@@ -102,3 +102,5 @@ python -m venv .venv
 
 ## ライセンス
 MIT License（[LICENSE](LICENSE)）
+
+exe に入っている部品（Python・pyserial など）の著作権表示とライセンスは [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) にあります。
