@@ -17,6 +17,7 @@ CW最小限 FTDX10（ftdx10-clar/）にならった最小限の画面（2026-11-
 データは無線機（USB の COM ポート）と、中継を使うときは仮想 COM（同じパソコンのログソフト）とやりとりするだけ。ネットには何も送らない。
 """
 
+import gc
 import json
 import math
 import os
@@ -34,7 +35,7 @@ try:
 except ImportError:  # selftest・デモだけなら無くても動く
     serial = None
 
-VERSION = "0.4.6"
+VERSION = "0.4.8"
 RADIO_ADDR = 0xA2   # IC-9700 の CI-V アドレス（初期値 A2h）
 CTRL_ADDR = 0xE0    # こちらのアドレス
 POLL_MS = 250       # いつもの読み出しの間隔
@@ -59,6 +60,7 @@ RADIO_GONE_SEC = 5.0
 # 今は返事を長めに待ち、来なければ本体から何か届くまで（最長 HOLD 秒）次を送らない。問い合わせは 1 つしか出さない。
 FREQ_WAIT = 1.0
 FREQ_HOLD = 2.0
+ACK_WAIT = 0.3      # 中継の命令を送る前に、このソフトの設定の命令への OK（FB/FA）を待つ最長（秒）
 RELAY_MAX = 4       # 中継の仕事がこれ以上たまっていたら、ログソフトの命令を捨てる（ログソフトは送り直す）
 
 MODE_NAMES = {0x00: "LSB", 0x01: "USB", 0x02: "AM", 0x03: "CW", 0x04: "RTTY", 0x05: "FM",
@@ -178,6 +180,21 @@ def app_dir():
 
 
 SETTINGS_PATH = os.path.join(app_dir(), "cw_simple_ic9700_settings.json")
+
+
+def clean_settings(d):
+    """設定ファイルの中身がこわれていても動くように、おかしい値を取り除く（無ければ初めの値になる。0.4.8）"""
+    if not isinstance(d, dict):
+        return {}
+    d = dict(d)
+    if type(d.get("baud")) is not int or d["baud"] not in BAUDS:
+        d.pop("baud", None)
+    if not isinstance(d.get("model"), str) or d["model"] not in MODELS:
+        d.pop("model", None)
+    for key in ("port", "relay_port"):
+        if not isinstance(d.get(key), str):
+            d.pop(key, None)
+    return d
 
 
 def now():
@@ -419,6 +436,8 @@ class Link:
         self.wlock = threading.Lock()
         self.write_lock = threading.Lock()
         self.waiters = []
+        self.acks = 0                # 返事を待たずに送った設定の命令のうち、OK（FB/FA）がまだ来ていない数
+        self.ack_cv = threading.Condition()
         self.parser = FrameParser(self._frame)
         self.thread = threading.Thread(target=self._read_loop, daemon=True)
 
@@ -443,6 +462,10 @@ class Link:
             return
         self.heard = True
         self.last_heard = now()
+        if f[4] in (0xFA, 0xFB) and f[2] == CTRL_ADDR:
+            with self.ack_cv:
+                self.acks = max(0, self.acks - 1)
+                self.ack_cv.notify_all()
         with self.wlock:
             for w in list(self.waiters):
                 if w["match"](f):
@@ -456,6 +479,23 @@ class Link:
             raise IOError("closed")
         with self.write_lock:
             self.ser.write(data)
+
+    def write_set(self, data):
+        """設定の命令を送る（返事は待たないが、OK がまだ来ていないことを数えておく）。"""
+        with self.ack_cv:
+            self.acks += 1
+        try:
+            self.write(data)
+        except Exception:
+            with self.ack_cv:
+                self.acks = max(0, self.acks - 1)
+            raise
+
+    def wait_acks(self, timeout):
+        """送りっぱなしの設定の命令への OK が、みな届くのを待つ。来なければあきらめて数え直す。"""
+        with self.ack_cv:
+            self.ack_cv.wait_for(lambda: self.acks == 0 or self.closed, timeout)
+            self.acks = 0
 
     def send_wait(self, data, timeout=1.0, match=None):
         """命令を送り、その返事（同じ命令・番号で始まるもの。「できません」FA でもよい）を待つ。来なければ None。"""
@@ -675,7 +715,9 @@ class FakeIC9700:
             self.hz = bcd_to_hz(b[5:10])
             self._ok()
         elif c == 0x10:
-            if n > 6:
+            if n > 6 and (b[5] & 0x0F > 9 or bcd1_to_num(b[5]) >= len(TS_TABLE)):
+                self._reply(0xFA)
+            elif n > 6:
                 self.ts = b[5]
                 self._ok()
             else:
@@ -773,6 +815,7 @@ class Knob(tk.Canvas):
     """マウスでつまんで回す大きなつまみ（CW最小限 FTDX10 と同じ）。ホイールでも回せる。時計回りで on_step(+n)。"""
 
     RIDGES = 48
+    DEAD = 0.15   # 中心からこの割合までは角度がふらつくので使わない
 
     def __init__(self, master, size, on_step, on_start=None, on_release=None):
         super().__init__(master, width=size, height=size, highlightthickness=0,
@@ -815,13 +858,17 @@ class Knob(tk.Canvas):
         x, y = c + math.cos(self.angle) * d, c + math.sin(self.angle) * d
         self.coords(self.dimple, x - dr, y - dr, x + dr, y + dr)
 
-    def _angle_at(self, e):
-        return math.atan2(e.y - self.c, e.x - self.c)
+    def _near_center(self, p, q):
+        """p から q へまっすぐ動かしたとき、中心のすぐ近くを通るか（中心からの座標）。"""
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        d2 = dx * dx + dy * dy
+        t = max(0.0, min(1.0, -(p[0] * dx + p[1] * dy) / d2)) if d2 else 0.0
+        return math.hypot(p[0] + t * dx, p[1] + t * dy) < self.r * self.DEAD
 
     def press(self, e):
         if not self.enabled:
             return
-        self.prev = self._angle_at(e)
+        self.prev = (e.x - self.c, e.y - self.c)
         if self.on_start:
             self.on_start()
 
@@ -835,11 +882,12 @@ class Knob(tk.Canvas):
     def drag(self, e):
         if self.prev is None:
             return
-        if math.hypot(e.x - self.c, e.y - self.c) < self.r * 0.15:   # 中心のすぐ近くは角度がふらつく
+        old, self.prev = self.prev, (e.x - self.c, e.y - self.c)
+        # 中心を横切ると角度が急に反対側へ変わり、周波数が大きく飛ぶ。そこは回したことにしない（0.4.8）
+        if self._near_center(old, self.prev):
             return
-        a = self._angle_at(e)
-        d = (a - self.prev + math.pi) % (2 * math.pi) - math.pi    # 画面は y が下向きなので + が時計回り
-        self.prev = a
+        a, b = (math.atan2(y, x) for x, y in (old, self.prev))
+        d = (b - a + math.pi) % (2 * math.pi) - math.pi    # 画面は y が下向きなので + が時計回り
         self.turn(math.degrees(d))
 
     def wheel(self, e):
@@ -894,6 +942,7 @@ class App(tk.Tk):
         self.closing = False         # ×で閉じる途中（電源を切ってから閉じる）
         self.relay = None            # 中継の仮想 COM（RelayPort）
         self.relay_state = ("", "black")
+        self.slide_start, self.slide_did = None, False   # スライダーに触る前の値・動かしたか（一度に動かすのは 1 本）
         self.reset_state()
         self.worker = threading.Thread(target=self._worker, daemon=True)
         self.worker.start()
@@ -970,16 +1019,17 @@ class App(tk.Tk):
     def load_settings(self):
         try:
             with open(self.settings_path, encoding="utf-8") as f:
-                d = json.load(f)
-                return d if isinstance(d, dict) else {}
+                return clean_settings(json.load(f))
         except Exception:
             return {}
 
     def save_settings(self):
-        data = {"port": self.port_var.get().split(" ")[0], "baud": int(self.baud_var.get()),
+        # COM ポートは画面の表示ではなく、ユーザーが選んだもの（self.settings）を保存する。
+        # ケーブルが無いときに仮に出ている別のポートで、覚えていたポートを消さないため（0.4.7）
+        data = {"port": self.settings.get("port") or "", "baud": int(self.baud_var.get()),
                 "lang": self.lang, "model": self.model,
                 "x10": bool(self.x10_var.get()),
-                "relay_on": bool(self.relay_on_var.get()), "relay_port": self.relay_port_var.get().split(" ")[0]}
+                "relay_on": bool(self.relay_on_var.get()), "relay_port": self.settings.get("relay_port") or ""}
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
@@ -1041,16 +1091,16 @@ class App(tk.Tk):
                     if kind != "poll":
                         self.pending_user -= 1
 
-    def cmd(self, data):
-        """命令を 1 つ送る（返事は待たない）。"""
-        self.run(lambda: self.send(data))
+    def cmd(self, data, read=False):
+        """命令を 1 つ送る（返事は待たない）。read=True は読み出し（返事が OK ではなく値で来るもの）。"""
+        self.run(lambda: self.send(data, read))
 
     # 以下 send・send_wait・loading は送る糸から呼ぶ
-    def send(self, data):
+    def send(self, data, read=False):
         link = self.link
         if link:
             try:
-                link.write(data)
+                (link.write if read else link.write_set)(data)
             except Exception:
                 pass
 
@@ -1089,6 +1139,7 @@ class App(tk.Tk):
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(cf, textvariable=self.port_var, width=30, state="readonly")
         self.port_box.grid(row=0, column=1, padx=4)
+        self.port_box.bind("<<ComboboxSelected>>", lambda e: self.port_chosen())
         self.refresh_btn = self.tw(ttk.Button(cf, command=self.refresh_ports, width=10), "refresh")
         self.refresh_btn.grid(row=0, column=2, padx=4)
         self.tw(ttk.Label(cf), "baud").grid(row=1, column=0, sticky="w", padx=6, pady=3)
@@ -1107,7 +1158,7 @@ class App(tk.Tk):
         self.relay_port_var = tk.StringVar()
         self.relay_box = ttk.Combobox(cf, textvariable=self.relay_port_var, width=30, state="readonly")
         self.relay_box.grid(row=3, column=1, padx=4)
-        self.relay_box.bind("<<ComboboxSelected>>", lambda e: self.relay_changed())
+        self.relay_box.bind("<<ComboboxSelected>>", lambda e: self.relay_changed(True))
         self.relay_lbl = ttk.Label(cf, text="", width=10)
         self.relay_lbl.grid(row=3, column=2, padx=4)
         self.tw(ttk.Label(cf, foreground="#666"), "relay_hint").grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 4))
@@ -1228,6 +1279,17 @@ class App(tk.Tk):
         s.bind("<ButtonRelease-1>", lambda e: on_release())
         return s
 
+    # スライダーは、動かしたときだけ無線機に送る。触れただけでは送らない
+    # （目盛りに合わない無線機の値 +35 Hz などが丸められたり、TWIN PBT が中央に戻ったりするため。0.4.8）
+    def slide_begin(self, scale):
+        self.slide_start, self.slide_did = scale.get(), False
+
+    def slide_check(self, scale):
+        """触る前の値から動いたことがあれば True"""
+        if scale.get() != self.slide_start:
+            self.slide_did = True
+        return self.slide_did
+
     def mark(self, btn, on):
         btn.config(bg=ON_BG if on else self.btn_bg, relief="sunken" if on else "raised")
 
@@ -1250,6 +1312,12 @@ class App(tk.Tk):
             pick = next((s for s in items if "com0com" in s.lower()), "")
         self.relay_port_var.set(pick)
 
+    def port_chosen(self):
+        port = self.port_var.get().split(" ")[0]
+        if port:
+            self.settings["port"] = port
+            self.save_settings()
+
     def toggle_connect(self):
         if self.link or self.connecting:
             self.disconnect()
@@ -1268,6 +1336,7 @@ class App(tk.Tk):
             if not port:
                 self.say("m_no_port")
                 return
+            self.settings["port"] = port
         self.save_settings()
         self.reset_state()
         self.power_busy = "on" if power_on else None
@@ -1391,6 +1460,8 @@ class App(tk.Tk):
         if g != self.gen:
             return
         was_off = self.power_busy == "off"   # 電源を切ったら USB が消えた、というときは「切れた」
+        if not was_off:
+            self.closing = False
         self.link = None
         self.gen += 1
         self.polling = False
@@ -1404,6 +1475,8 @@ class App(tk.Tk):
 
     def disconnect(self, key="m_closed", **kw):
         link = self.link
+        if key != "m_power_off":
+            self.closing = False     # 閉じる途中でも、ほかの理由で切ったら「電源を切ってから閉じる」はやめる
         self.connecting = False
         self.polling = False
         self.power_busy = None
@@ -1439,12 +1512,15 @@ class App(tk.Tk):
     def power_off(self, confirm=True):
         if not (self.link and self.polling) or self.power_busy:
             return
-        if confirm and not messagebox.askyesno(self.t("app_name"), self.t("q_power_off")):
-            return
+        g = self.gen
+        if confirm:
+            if not messagebox.askyesno(self.t("app_name"), self.t("q_power_off")):
+                return
+            if g != self.gen or not self.link or self.power_busy:   # 窓が出ている間に接続が切れた
+                return
         self.power_busy = "off"
         self.update_controls()
         self.say("m_powering_off")
-        g = self.gen
 
         def job():
             # 切る命令を送り、少し待って周波数を読む。返事が無ければ切れた。返事があれば送り直す
@@ -1488,7 +1564,10 @@ class App(tk.Tk):
         self.relay_state = (key, color)
         self.relay_lbl.config(text=self.t(key) if key else "", foreground=color)
 
-    def relay_changed(self):
+    def relay_changed(self, chosen=False):
+        port = self.relay_port_var.get().split(" ")[0]
+        if port and (chosen or self.relay_on_var.get()):
+            self.settings["relay_port"] = port
         self.save_settings()
         self.stop_relay()
         if self.link and self.polling and self.relay_on_var.get():
@@ -1559,7 +1638,13 @@ class App(tk.Tk):
         data = f
         if body[:2] == b"\x18\x01":   # 電源を入れる命令には FE をたくさん付ける
             data = bytes([0xFE] * POWER_ON_FE.get(int(self.baud_var.get()), 119)) + f[2:]
-        r = self.send_wait(data, 0.5, lambda x: x[2] == ctrl and (x[4] in (0xFA, 0xFB) or x[4:4 + k] == body[:k]))
+        # ログソフトがこのソフトと同じアドレス（E0）のとき、つまみなどの命令への OK をログソフトあてと取り違えないように、
+        # 先にそれを待つ。周波数・モードの読み出し（02〜04）に OK（FB）が返ることはないので、それも受け取らない（0.4.7）
+        link = self.link
+        if link and ctrl == CTRL_ADDR:
+            link.wait_acks(ACK_WAIT)
+        ng = (0xFA,) if body in (b"\x02", b"\x03", b"\x04") else (0xFA, 0xFB)
+        r = self.send_wait(data, 0.5, lambda x: x[2] == ctrl and (x[4] in ng or x[4:4 + k] == body[:k]))
         rp = self.relay
         if r and rp:
             rp.write(r)
@@ -1669,7 +1754,7 @@ class App(tk.Tk):
                 self.show_state()
                 self.show_width()
                 if width_max(self.mode) is not None:
-                    self.cmd(civ(0x1A, 0x03))
+                    self.cmd(civ(0x1A, 0x03), read=True)
         elif c == 0x1A and f[5] == 0x03 and n >= 8:
             idx = bcd1_to_num(f[6])
             if not self.width_busy and now() - self.width_sent >= 1.5 and idx != self.width_idx:
@@ -1821,8 +1906,8 @@ class App(tk.Tk):
         s = TS_TABLE[code] or FINE_HZ
         self.set_step(s)
         self.radio_ts = TS_TABLE[code]
-        self.cmd(civ(0x10, code))
-        self.after(300, lambda: self.link and self.cmd(civ(0x10)))
+        self.cmd(civ(0x10, num_to_bcd1(code)))   # 番号は BCD（50 kHz は 10h、100 kHz は 11h）
+        self.after(300, lambda: self.link and self.cmd(civ(0x10), read=True))
         r = jround(self.cur_hz / s) * s   # 押した単位で四捨五入する（例: 144.050.880 で 1 kHz → 144.051.000）
         if r != self.cur_hz:
             self.tune_to(r, True)
@@ -1899,10 +1984,11 @@ class App(tk.Tk):
 
     def rit_pressed(self):
         if self.link:
+            self.slide_begin(self.rit_scale)
             self.rit_busy = True
 
     def rit_moved(self, v):
-        if self.rit_busy:
+        if self.rit_busy and self.slide_check(self.rit_scale):
             self.rit_val.config(text=fmt_offset(v))
             self.show_rx_freq(v)
 
@@ -1910,6 +1996,9 @@ class App(tk.Tk):
         if not self.rit_busy:
             return
         self.rit_busy = False
+        if not self.slide_check(self.rit_scale):
+            self.show_rit()
+            return
         if self.link:
             v = int(self.rit_scale.get())
             self.offset_hz = v
@@ -1940,12 +2029,16 @@ class App(tk.Tk):
             data = civ(0x16, 0x47, value)
         self.cmd(data)
 
+    def cw_scale(self, key):
+        return self.wpm_scale if key == "wpm" else self.pwr_scale
+
     def slider_pressed(self, key):
         if self.link:
+            self.slide_begin(self.cw_scale(key))
             self.slider_busy[key] = True
 
     def slider_moved(self, key, v):
-        if not self.slider_busy[key]:
+        if not self.slider_busy[key] or not self.slide_check(self.cw_scale(key)):
             return
         if key == "wpm":
             self.wpm_lbl.config(text=self.t("speed", v=f"{v} WPM"))
@@ -1956,8 +2049,11 @@ class App(tk.Tk):
         if not self.slider_busy[key]:
             return
         self.slider_busy[key] = False
-        scale = self.wpm_scale if key == "wpm" else self.pwr_scale
-        self.send_cw(key, int(scale.get()))
+        scale = self.cw_scale(key)
+        if self.slide_check(scale):
+            self.send_cw(key, int(scale.get()))
+        else:
+            self.show_cw()
 
     def press_w(self, i):
         mx = self.band_max_w()
@@ -1975,16 +2071,20 @@ class App(tk.Tk):
     # ---------------- 帯域幅
     def width_pressed(self):
         if self.link and self.width_idx is not None and width_max(self.mode) is not None:
+            self.slide_begin(self.width_scale)
             self.width_busy = True
 
     def width_moved(self, v):
-        if self.width_busy and self.mode is not None:
+        if self.width_busy and self.mode is not None and self.slide_check(self.width_scale):
             self.width_lbl.config(text=self.t("width", v=fmt_width(idx_to_hz(self.mode, v))))
 
     def width_released(self):
         if not self.width_busy:
             return
         self.width_busy = False
+        if not self.slide_check(self.width_scale):
+            self.show_width()
+            return
         if not self.link:
             return
         idx = int(self.width_scale.get())
@@ -2003,10 +2103,15 @@ class App(tk.Tk):
         if self.power_busy:
             return
         if self.link and self.polling and not self.demo:
+            g = self.gen
             ans = messagebox.askyesnocancel(self.t("app_name"), self.t("q_close_power_off"))
             if ans is None:
                 return
-            if ans:
+            if ans and (g != self.gen or not self.link):   # 窓が出ている間に接続が切れた
+                if self.last_msg[0] != "m_radio_off":      # 電源が切れたのではなさそう（ケーブルが抜けたなど）→ 閉じずに知らせる
+                    messagebox.showerror(self.t("app_name"), self.t("e_close_power_off"))
+                    return
+            elif ans:
                 self.closing = True
                 self.power_off(confirm=False)
                 return
@@ -2026,6 +2131,70 @@ class App(tk.Tk):
 
 # ---------------------------------------------------------------- 自己テスト
 
+def selftest_ports(folder):
+    """COM ポートの記憶: ケーブルが無いときに閉じても消えない・選び直してから「更新」しても戻らない"""
+    global list_serial_ports
+    path = os.path.join(folder, "ports.json")
+    real = list_serial_ports
+    ports = ["COM3  x", "COM9  IC-9700", "COM22  com0com"]
+
+    def saved():
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d["port"], d["relay_port"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"port": "COM9", "relay_port": "COM22"}, f)
+    try:
+        list_serial_ports = lambda: ports[:1]
+        a = App(settings_path=path)
+        a.withdraw()
+        assert a.port_var.get().startswith("COM3")
+        a.finish_close()
+        assert saved() == ("COM9", "COM22"), saved()
+        list_serial_ports = lambda: ports
+        a = App(settings_path=path)
+        a.withdraw()
+        assert a.port_var.get().startswith("COM9") and a.relay_port_var.get().startswith("COM22")
+        a.update()   # 窓の準備が済んでから選ぶ（済む前の合図は届かない）
+        a.port_box.current(0)
+        a.port_box.event_generate("<<ComboboxSelected>>")
+        a.update()
+        a.refresh_ports()
+        assert a.port_var.get().startswith("COM3"), a.port_var.get()
+        a.finish_close()
+        assert saved() == ("COM3", "COM22"), saved()
+    finally:
+        list_serial_ports = real
+    a = None
+    gc.collect()   # 閉じた窓の後片付けは、この（画面の）糸で済ませる
+
+
+def selftest_knob(k):
+    """つまみ: 中心を横切っても飛ばない・ふつうに回せば動く"""
+    class Ev:
+        def __init__(self, x, y):
+            self.x, self.y = k.c + x, k.c + y
+    got = []
+    keep = k.on_step, k.on_start, k.on_release, k.acc
+    k.on_step, k.on_start, k.on_release = got.append, None, None
+
+    def path(pts):
+        got.clear()
+        k.acc = 0.0
+        k.press(Ev(*pts[0]))
+        for p in pts[1:]:
+            k.drag(Ev(*p))
+        k.release(None)
+        return sum(got)
+    try:
+        assert abs(path([(60 - i * 2, 1) for i in range(61)])) <= 1      # ゆっくり横切る
+        assert abs(path([(60, 3), (-60, 3)])) <= 1                       # 速く横切る
+        arc = [(60 * math.cos(math.radians(a)), 60 * math.sin(math.radians(a))) for a in range(0, 96, 5)]
+        assert path(arc) == 9 and path(arc[::-1]) == -9                  # 95° 回す
+    finally:
+        k.on_step, k.on_start, k.on_release, k.acc = keep
+
+
 def selftest():
     assert hz_to_bcd(144_050_000) == [0x00, 0x00, 0x05, 0x44, 0x01] and bcd_to_hz(hz_to_bcd(1_295_123_450)) == 1_295_123_450
     assert offset_to_bytes(-120) == [0x20, 0x01, 0x01] and bytes_to_offset(offset_to_bytes(-120)) == -120
@@ -2043,6 +2212,11 @@ def selftest():
         assert names[0] == names[1], key
 
     import tempfile
+    selftest_ports(tempfile.mkdtemp())
+    good = {"baud": 9600, "model": "w20", "port": "COM9", "relay_port": "COM22", "x10": True}
+    assert clean_settings(good) == good and clean_settings([1]) == {}
+    assert clean_settings({"baud": 115200.0, "model": ["w50"], "port": 5, "relay_port": None, "lang": "en"}) == {"lang": "en"}
+    assert clean_settings({"baud": [1], "model": {}}) == {}
     app = App(settings_path=os.path.join(tempfile.mkdtemp(), "settings.json"))
     app.withdraw()
 
@@ -2073,9 +2247,24 @@ def selftest():
     app.on_knob(5)
     app.flush()
     wait_until(lambda: fake.hz == 144_050_500, 3, "knob")
+    selftest_knob(app.knob)
     # 1目盛り 10 Hz（TS OFF）
     app.press_step(False)
     wait_until(lambda: fake.ts == 0 and app.step == FINE_HZ, 3, "step")
+    # 本体の TS が 100 kHz → 10 Hz にして ▼ で戻せる（番号は BCD）
+    fake.ts = 0x11
+    wait_until(lambda: app.step == 100_000, 3, "TS 100k")
+    app.press_step(False)
+    wait_until(lambda: fake.ts == 0, 3, "TS off")
+    app.press_step(True)
+    wait_until(lambda: fake.ts == 0x11, 3, "TS back to 100k")
+    end = now() + 1.0
+    while now() < end:   # 読み直しても 100 kHz のまま
+        app.update()
+        time.sleep(0.01)
+    assert app.step == 100_000, app.step
+    app.press_step(False)
+    wait_until(lambda: fake.ts == 0 and app.step == FINE_HZ, 3, "TS off again")
     # 本体でスピード・ブレークインを変える → 画面に出る
     t0 = now()
     fake.wpm = num_to_bcd2(wpm_to_raw(30))
@@ -2087,15 +2276,15 @@ def selftest():
     app.press_w(1)   # 10 W → 20 %
     wait_until(lambda: fake.bk == 2 and bcd2_to_num(fake.pwr) == jround(pct_to_raw(20)), 3, "bk / W")
     assert "10 W" in app.pwr_lbl.cget("text"), app.pwr_lbl.cget("text")
-    app.slider_busy["wpm"] = True
+    app.slider_pressed("wpm")
     app.wpm_scale.set(22)
     app.slider_released("wpm")
     wait_until(lambda: raw_to_wpm(bcd2_to_num(fake.wpm)) == 22, 3, "wpm")
     # RIT
     app.press_rit()
-    app.rit_busy = True
     app.x10_var.set(False)
     app.set_rit_range()
+    app.rit_pressed()
     app.rit_scale.set(-80)
     app.rit_released()
     wait_until(lambda: fake.rit == 1 and bytes_to_offset(fake.off) == -80, 3, "RIT")
@@ -2107,6 +2296,23 @@ def selftest():
     app.x10_var.set(False)  # 戻すと -80
     app.toggle_x10()
     wait_until(lambda: bytes_to_offset(fake.off) == -80, 3, "RIT x1")
+    # スライダーに触れただけ（動かさない）→ 何も送らず、表示も変わらない
+    app.offset_sent = app.cw_sent["wpm"] = app.cw_sent["pct"] = 0
+    fake.off = offset_to_bytes(35)
+    fake.wpm, fake.pwr = num_to_bcd2(100), num_to_bcd2(100)
+    wait_until(lambda: app.offset_hz == 35 and app.cw["wpm"] == raw_to_wpm(100) and app.cw["pct"] == 39, 5, "radio values")
+    sets = []
+    real_cmd = app.cmd
+    app.cmd = lambda data, read=False: sets.append(data)
+    for down, up in ((app.rit_pressed, app.rit_released), (app.width_pressed, app.width_released),
+                     (lambda: app.slider_pressed("wpm"), lambda: app.slider_released("wpm")),
+                     (lambda: app.slider_pressed("pct"), lambda: app.slider_released("pct"))):
+        down()
+        app.update_idletasks()
+        up()
+    del app.cmd
+    assert app.cmd == real_cmd and not sets, sets
+    assert app.rit_val.cget("text") == "+35 Hz" and not (app.rit_busy or app.width_busy or any(app.slider_busy.values()))
     # キーの種類
     app.send_cw("key", 1)
     wait_until(lambda: fake.key == 1, 3, "key type")
@@ -2120,7 +2326,7 @@ def selftest():
     assert app.rx_lbl.cget("text") == fmt_freq(app.cur_hz + 250) + " Hz"
     app.flush()
     # 帯域幅
-    app.width_busy = True
+    app.width_pressed()
     app.width_scale.set(9)
     app.width_released()
     wait_until(lambda: fake.widths[fake.fil] == num_to_bcd1(9), 3, "width")
@@ -2190,6 +2396,25 @@ def selftest():
     assert t1 - t0 < 1.0
     log.block = False
     app.stop_relay()
+    assert log.closed
+    log = FakeLogger()   # 前のものは、止めた書き込み（1 秒）が残っているので新しくする
+    app.start_relay(ser=log)
+    # ログソフトも E0 のとき: つまみの命令への OK を、周波数の問い合わせの返事と取り違えない
+    wait_until(lambda: app.pending == 0 and not app.busy_now(), 3, "idle")
+    fake.slow = 0.03
+    want = bytes([0xFE, 0xFE, CTRL_ADDR, RADIO_ADDR, 0x03])
+    ok_e0 = bytes([0xFE, 0xFE, CTRL_ADDR, RADIO_ADDR, 0xFB, 0xFD])
+    for i in range(20):
+        log.got.clear()
+        app.cmd(civ(0x05, *hz_to_bcd(145_010_000 + i * 100)))
+        log.feed(civ(0x03))
+        wait_until(lambda: want in log.got, 3, "relay E0")
+        assert ok_e0 not in log.got, i
+    log.got.clear()
+    log.feed(civ(0x05, *hz_to_bcd(145_000_000)))   # ログソフトの設定の命令には OK を返す
+    wait_until(lambda: ok_e0 in log.got, 3, "relay E0 set")
+    fake.slow = 0.0
+    app.stop_relay()
     assert log.closed and app.relay is None
     # 本体で 1200 MHz へ → W ボタンが 10 W 用に
     fake.hz = 1_295_000_000
@@ -2242,7 +2467,31 @@ def selftest():
     print(f"  返事が 1.5 秒遅れる間の周波数の問い合わせ: 8 秒で {fake.n03 - n0} 回")
     assert fake.n03 - n0 <= 6, fake.n03 - n0   # 0.4.1 は約 15 回送っていた
     fake.slow = 0.0
-    app.disconnect()
+    # 電源・閉じるの窓が出ている間に接続が切れた →「はい」でも固まらず、つなぎ直せる。あとで電源を切っても勝手に閉じない
+    old = messagebox.askyesno, messagebox.askyesnocancel, messagebox.showerror
+    errors = []
+
+    def lost_yes(*_a):
+        app.on_lost(app.gen)
+        return True
+    messagebox.askyesno = messagebox.askyesnocancel = lost_yes
+    messagebox.showerror = lambda *a: errors.append(a)
+    try:
+        app.power_off()
+        assert app.power_busy is None and not app.link
+        fake = FakeIC9700()
+        app.start_connect(fake=fake)
+        wait_until(lambda: app.polling, 10, "reconnect after dialog")
+        app.demo = False
+        app.on_close()
+        assert app.winfo_exists() and not app.closing and len(errors) == 1
+        app.start_connect(fake=FakeIC9700())   # 切れたものは使い回さない（前の読む糸が残っているため）
+        wait_until(lambda: app.polling, 10, "reconnect after close dialog")
+        app.power_off(confirm=False)
+        wait_until(lambda: app.last_msg[0] == "m_power_off", 6, "power off after close dialog")
+        assert app.winfo_exists()
+    finally:
+        messagebox.askyesno, messagebox.askyesnocancel, messagebox.showerror = old
     app.on_close()
     print("selftest OK")
 
