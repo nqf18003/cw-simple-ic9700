@@ -16,7 +16,13 @@ It is the IC-9700 sibling of [CW Simple FTDX10](https://github.com/nqf18003/cw-s
   If you close the program while connected, it asks whether to turn the radio off too.
   If you switch the radio off with its own power switch, the program notices the silence and disconnects.
 - **Frequency knob**: turn the big knob to change the frequency. The step is the radio's tuning step (TS) or 10 Hz.
-  The status area shows both the transmit frequency (dial) and the receive frequency (including the RIT shift).
+  Both the transmit frequency (dial) and the receive frequency (including the RIT shift) are shown.
+- **Type or paste a frequency**: click the transmit or receive number to edit it. Right-click → "Paste" also works. Enter to set, Esc to cancel.
+  Both `144.300` (MHz) and `144300` (kHz) work. Frequencies outside the 144, 430 and 1200 MHz bands are not sent.
+  With RIT on, typing into the receive number sets the dial so that the receive frequency becomes that value.
+- **CW / CW-R buttons**: the current mode is green. Connecting alone never changes the mode.
+- **Band stacks**: the radio's three stored settings for each of 144, 430 and 1200 MHz appear as 3×3 buttons. Press one to move to its frequency and mode.
+  Green is where you are now; light blue is the last one used on another band. After you tune, the new frequency and mode are written back to the radio's band stack (see "About band stacks").
 - **RIT**: a slider shifts the receive frequency by ±100 Hz (10 Hz steps), or ±1000 Hz (100 Hz steps) with "×10" ticked, with an RIT ON/OFF button.
   The IC-9700 has no ΔTX (transmit-only shift), so the receive frequency is shifted. Changes made on the radio are followed.
 - **CW speed** (6–48 WPM), **break-in** (OFF / SEMI / FULL) and **key type** (straight / bug / paddle)
@@ -25,7 +31,7 @@ It is the IC-9700 sibling of [CW Simple FTDX10](https://github.com/nqf18003/cw-s
 - **Filter**: filter width (WIDTH).
 - **Relay for logging software**: with com0com (virtual COM ports), a logger such as CTESTWIN can use the same radio through this program (see below).
 
-Use the radio itself for band and mode changes (the program is kept minimal on purpose).
+For modes other than CW / CW-R, use the band stack buttons or the radio itself (the program is kept minimal on purpose).
 
 ## Requirements
 - Windows 10 / 11
@@ -48,6 +54,15 @@ Use the radio itself for band and mode changes (the program is kept minimal on p
 6. The top-right button ("English" / "日本語") switches the language.
 
 "Demo" lets you try the screen without a radio.
+
+## About band stacks
+- This program **overwrites the radio's band stacks**. It writes when you leave the current stack (moving to another stack or band), and when you disconnect, close the program, or power the radio off from the program.
+  Only the frequency, mode and filter are replaced; tone and other settings are kept. If you want to keep the original contents, note them down from the radio's screen first.
+- If no stack matches the current frequency, none is green and nothing is written.
+- **While using this program, change bands only from this program.** The blue "in use" mark on the radio's screen can be neither read nor moved by the program.
+  If you move with the program and then switch on the radio's screen, the radio stores the current frequency in the stack that has its own mark, so a different stack than you expect may change.
+- After choosing a stack on the radio's screen, press "Reload" to match the display (changes not yet written are discarded).
+- If you turn the radio off with its own power switch, the last change is not written.
 
 ## Relay for logging software (optional)
 A COM port can be opened by only one program, so to use a logger (such as CTESTWIN) at the same time,

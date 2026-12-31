@@ -5,6 +5,8 @@ IC-9700 USB コントローラー（ウェブ版）の exe 版を、CW最小限 
 IC-9700 に USB ケーブル（COM ポート、CI-V）でつなぎ、CW 運用に要るものだけを操作する Windows ソフト。
 CW最小限 FTDX10（ftdx10-clar/）にならった最小限の画面（2026-11-23 ユーザーの希望）:
   周波数・大きなつまみ・1目盛り、RIT（スライダー）、CW スピード・ブレークイン、送信パワー（スライダーと W ボタン）、帯域幅。
+  0.6.0 でバンドスタック（144・430・1200 の 3 つずつ）のボタンを足した（0.7.0 から、離れるときに無線機へ書く）。
+  0.5.0 で CW・CW-R のボタンと、周波数の直接入力・貼り付けを足し、並びと書体を FTDX10 版 v2.9.0 にそろえた。
   0.4.0 で電源 ON/OFF のボタンと、ログソフトの中継（com0com の仮想 COM）を足した（FTDX10 版にならった。2026-11-23 ユーザーの希望）。
 命令や読み出しの決まりはウェブ版（ic9700-usb/app.js）と同じ（ic9700-usb/CLAUDE.md）。
 
@@ -22,11 +24,14 @@ import json
 import math
 import os
 import queue
+import re
 import string
 import sys
 import threading
 import time
 import tkinter as tk
+import unicodedata
+from decimal import ROUND_HALF_UP, Decimal
 from tkinter import messagebox, ttk
 
 try:
@@ -35,7 +40,7 @@ try:
 except ImportError:  # selftest・デモだけなら無くても動く
     serial = None
 
-VERSION = "0.4.8"
+VERSION = "0.7.0"
 RADIO_ADDR = 0xA2   # IC-9700 の CI-V アドレス（初期値 A2h）
 CTRL_ADDR = 0xE0    # こちらのアドレス
 POLL_MS = 250       # いつもの読み出しの間隔
@@ -60,11 +65,13 @@ RADIO_GONE_SEC = 5.0
 # 今は返事を長めに待ち、来なければ本体から何か届くまで（最長 HOLD 秒）次を送らない。問い合わせは 1 つしか出さない。
 FREQ_WAIT = 1.0
 FREQ_HOLD = 2.0
+STACK_WAIT = 1.0    # バンドスタックの返事を待つ最長（秒）
 ACK_WAIT = 0.3      # 中継の命令を送る前に、このソフトの設定の命令への OK（FB/FA）を待つ最長（秒）
 RELAY_MAX = 4       # 中継の仕事がこれ以上たまっていたら、ログソフトの命令を捨てる（ログソフトは送り直す）
 
 MODE_NAMES = {0x00: "LSB", 0x01: "USB", 0x02: "AM", 0x03: "CW", 0x04: "RTTY", 0x05: "FM",
               0x07: "CW-R", 0x08: "RTTY-R", 0x17: "DV", 0x22: "DD"}
+CW_MODES = [("CW", 0x03), ("CW-R", 0x07)]   # モードのボタン（v0.5.0）
 BANDS = [
     {"code": 0x01, "name": "144", "lo": 144_000_000, "hi": 148_000_000, "hz": 144_050_000},
     {"code": 0x02, "name": "430", "lo": 420_000_000, "hi": 450_000_000, "hz": 430_050_000},
@@ -80,6 +87,13 @@ W_BUTTONS = {10: [1, 2, 5, 10], 20: [2, 5, 10, 20], 50: [5, 10, 20, 50], 75: [5,
 GREEN = "#2e7d32"   # ON のボタンの色（FTDX10 版のキーヤー ON と同じ）
 ON_BG = "#bcd8ff"   # 選んでいるボタンの色
 
+# 書体（v0.5.0。CW最小限 FTDX10 とそろえた）。ここに無いものは標準の Yu Gothic UI 9
+FONT_TITLE = ("Yu Gothic UI", 16, "bold")  # ソフトの名前
+FONT_VALUE = ("Yu Gothic UI", 14, "bold")  # RIT の値
+FONT_ITEM = ("Yu Gothic UI", 10, "bold")   # 項目の名前とその値、色の付くボタン
+FONT_FREQ = ("Consolas", 22, "bold")       # 周波数（桁がそろう等幅の書体）
+KNOB_SIZE = 200
+
 # 画面の文字（キー → (日本語, 英語)）。足すときは両方書く。{ } の名前は両方でそろえる（自己テストで確かめる）
 TEXTS = {
     "app_name": ("CW最小限 IC-9700", "CW Simple IC-9700"),
@@ -92,9 +106,8 @@ TEXTS = {
     "q_close_power_off": ("無線機の電源も切りますか？\n\nはい: 電源を切ってから閉じる\nいいえ: 電源は入れたまま閉じる\nキャンセル: 閉じない",
                           "Also turn the radio off?\n\nYes: turn it off, then close\nNo: close and leave it on\nCancel: do not close"),
     "e_close_power_off": ("無線機の電源を切れなかったので、閉じるのをやめました。", "The radio could not be turned off, so the program was not closed."),
-    "relay": ("中継する", "Relay"),
-    "relay_hint": ("↑ ログソフト（CTESTWIN など）とつなぐ仮想 COM（com0com）の片方",
-                   "↑ One side of the virtual COM pair (com0com) shared with your logger (e.g. CTESTWIN)"),
+    "relay": ("中継", "Relay"),
+    "relay_hint": ("↑ ログソフト用の仮想 COM（com0com）", "↑ Virtual COM port (com0com) for your logger"),
     "relaying": ("中継中", "Relaying"),
     "relay_failed": ("失敗", "Failed"),
     "relay_stopped": ("停止", "Stopped"),
@@ -105,10 +118,9 @@ TEXTS = {
     "connect": ("接続", "Connect"),
     "disconnect": ("切断", "Disconnect"),
     "demo": ("デモ", "Demo"),
-    "port_hint": ("↑ IC-9700 の COM ポートは 2 つ。番号の小さいほう（CI-V）を選ぶ", "↑ The IC-9700 has two COM ports. Choose the lower number (CI-V)"),
-    "sec_rit": ("RIT（受信だけずらす。スライダーから手を離すと送ります）", "RIT (receive only; sent when you release the slider)"),
-    "rit_note": ("IC-9700は送信だけはずらせないので、受信をずらします。無線機で変えると、ここも合わせて変わります",
-                 "The IC-9700 cannot shift only the transmit frequency, so this shifts the receive frequency. Changes on the radio are followed here."),
+    "port_hint": ("↑ ポートは 2 つ。番号の小さいほうを選ぶ", "↑ Two ports: choose the lower number"),
+    "sec_rit": ("RIT（受信だけずらす）", "RIT (receive only)"),
+    "rit_note": ("無線機の RIT と連動します（IC-9700 は送信だけをずらせません）", "Follows the radio's RIT (the IC-9700 cannot shift transmit only)"),
     "x10": ("×10（±1000 Hz）", "×10 (±1000 Hz)"),
     "sec_cwpwr": ("CW・送信パワー", "CW / RF power"),
     "speed": ("CW スピード  {v}", "CW speed  {v}"),
@@ -125,12 +137,29 @@ TEXTS = {
     "sec_fil": ("フィルター", "Filter"),
     "width": ("幅（WIDTH）  {v}", "Width  {v}"),
     "fil_fixed": ("このモードでは変えられません", "fixed in this mode"),
-    "sec_state": ("無線機の今の状態（つまみで周波数を変えられます）", "Radio status (turn the knob to change the frequency)"),
-    "tx_freq": ("送信（ダイヤルの周波数）", "Transmit (dial frequency)"),
-    "rx_freq": ("受信（RIT でずらした分を入れた周波数）", "Receive (including the RIT shift)"),
+    "sec_state": ("周波数（つまみ、または数字をクリックして変更）", "Frequency (turn the knob, or click a number)"),
+    "tx_freq": ("送信（ダイヤル）", "Transmit (dial)"),
+    "rx_freq": ("受信（RIT 込み）", "Receive (with RIT)"),
     "rx_shift": ("送信から {v}", "{v} from transmit"),
     "rx_same": ("RIT OFF（送信と同じ）", "RIT OFF (same as transmit)"),
     "step": ("1目盛り", "Step"),
+    "stack": ("バンドスタック", "Band stacks"),
+    "reread": ("読み直す", "Reload"),
+    "m_stack_move": ("{v} Hz（{m}）に移りました。", "Moved to {v} Hz ({m})."),
+    "m_stack_read": ("無線機のバンドスタックを読み直しました。", "Band stacks reloaded from the radio."),
+    "m_stack_wfail": ("無線機のバンドスタックに書けませんでした（{v}）。", "Could not save to the radio's band stack ({v})."),
+    "m_stack_fail": ("無線機のバンドスタックを読めませんでした。", "Could not read the band stacks from the radio."),
+    "sec_mode": ("モード", "Mode"),
+    "m_mode": ("モードを {v} にしています…", "Changing the mode to {v}…"),
+    "m_mode_ok": ("モードを {v} にしました。", "Mode set to {v}."),
+    "m_mode_ng": ("モードを {v} にできませんでした（無線機が受け付けませんでした）。", "The radio did not accept the mode {v}."),
+    "m_freq_edit": ("周波数を入力するか貼り付けて、Enter で決定（Esc でやめる）。144.300（MHz）でも 144300（kHz）でも入ります。",
+                    "Type or paste a frequency, then press Enter (Esc to cancel). Both 144.300 (MHz) and 144300 (kHz) work."),
+    "paste": ("貼り付け", "Paste"),
+    "m_freq_set": ("周波数を {v} Hz にしました。", "Frequency set to {v} Hz."),
+    "m_freq_bad": ("周波数として読めないか、範囲（144・430・1200 MHz 帯）の外です。", "Not a frequency, or outside the 144, 430 and 1200 MHz bands."),
+    "m_freq_ng": ("周波数を {v} Hz にできませんでした（無線機が受け付けませんでした）。", "The radio did not accept {v} Hz."),
+    "blank": (" ", " "),
     "locked": ("本体のダイヤルがロックされています", "The dial is locked on the radio"),
     "loading": ("本体から読み取り中…", "Reading from the radio…"),
     "m_hello": ("COM ポートを選んで「接続」を押してください（無線機が無いときは「デモ」で画面を試せます）。",
@@ -306,6 +335,11 @@ def fmt_freq(hz):
     return f"{s[:-6]}.{s[-6:-3]}.{s[-3:]}"
 
 
+def fmt_stack(hz):
+    """バンドスタックのボタンの周波数（10 Hz まで。無線機の画面と同じ）。例: 144.050.00"""
+    return fmt_freq(hz)[:-1]
+
+
 def fmt_mhz(hz):
     return f"{hz / 1e6:.6f}"
 
@@ -324,6 +358,28 @@ def fmt_w(x):
     if x < 10:
         return f"{x:.1f}"
     return str(jround(x))
+
+
+def parse_freq(text):
+    """入力・貼り付けた文字を周波数（Hz）にする。読めない・バンドの外なら None（v0.5.0）。
+    単位が無いときは、MHz・kHz・Hz のうち 144・430・1200 MHz 帯に入るものにする（3 つの帯では取り違えが起きない）。
+    例: '144.300'・'144300'・'144,300.0 kHz'・'144300000'・'144.300.000'（画面の表示の形）→ 144300000"""
+    t = re.sub(r"\s", "", unicodedata.normalize("NFKC", str(text))).lower()
+    m = re.fullmatch(r"(.*?)(mhz|khz|hz)?", t)
+    num, unit = m[1], m[2]
+    if re.fullmatch(r"\d{1,4}\.\d{3}\.\d{2,3}", num):   # 点が 2 つ: 初めの点までが MHz
+        head, rest = num.split(".", 1)
+        num, unit = head + "." + rest.replace(".", ""), "mhz"
+    elif re.fullmatch(r"\d{1,4}(,\d{3})+(\.\d+)?", num):
+        num = num.replace(",", "")
+    if not re.fullmatch(r"[0-9]{1,10}(\.[0-9]{1,9})?", num):
+        return None
+    scales = {"mhz": 1_000_000, "khz": 1000, "hz": 1}
+    for k in ([unit] if unit else scales):
+        hz = int((Decimal(num) * scales[k]).to_integral_value(ROUND_HALF_UP))
+        if band_of(hz):
+            return hz
+    return None
 
 
 def band_of(hz):
@@ -638,6 +694,11 @@ class FakeIC9700:
         self.f16 = {0x02: 0, 0x22: 0, 0x40: 0, 0x41: 0, 0x48: 0}
         self.cw_texts = []       # 受け取ったモールス文（自己テストで見る）
         self.lock_log = []       # ロックの変化（自己テストで見る）
+        self.log = []            # 周波数・モードを変える命令（自己テストで見る）
+        self.stack_writes = 0    # バンドスタックに書いた回数
+        self.stack_tail = {}     # (バンド, 番号) → データモードから後ろの中身（トーンなど）
+        self.stack_mode = ""     # "mute": 書くが返事をしない、"ng": 書かずに断る（自己テストで使う）
+        self.refuse = False      # 周波数・モードを変える命令を断る（自己テストで使う）
         self.parser = FrameParser(self._cmd)
 
     @property
@@ -708,6 +769,11 @@ class FakeIC9700:
             self._reply(0x00, *hz_to_bcd(self.hz))
             return
         c, n = b[4], len(b)
+        if c in (0x05, 0x06, 0x26):
+            self.log.append(bytes(b[4:-1]))
+            if self.refuse:
+                self._reply(0xFA)
+                return
         if c == 0x03:
             self.n03 += 1
             self._reply(0x03, *hz_to_bcd(self.hz))
@@ -774,16 +840,23 @@ class FakeIC9700:
             else:
                 self._reply(0x16, 0x50, self.lock)
         elif c == 0x1A and b[5] == 0x01 and n > 9:   # バンドの記憶の書き込み
+            if self.stack_mode == "ng":
+                self._reply(0xFA)
+                return
+            self.stack_writes += 1
             if b[6] in self.stack:
                 self.stack[b[6]][b[7] - 1] = [bcd_to_hz(b[8:13]), b[13], b[14]]
-            self._ok()
+                self.stack_tail[b[6], b[7]] = bytes(b[15:-1])
+            if self.stack_mode != "mute":
+                self._ok()
         elif c == 0x1A and b[5] == 0x01:
             st = self.stack.get(b[6])
             st = st[b[7] - 1] if st and 1 <= b[7] <= 3 else None
             if not st:
                 self._reply(0xFA)
             else:
-                self._reply(0x1A, 0x01, b[6], b[7], *hz_to_bcd(st[0]), st[1], st[2], 0x00, 0x00, 0x00)
+                self._reply(0x1A, 0x01, b[6], b[7], *hz_to_bcd(st[0]), st[1], st[2],
+                            *self.stack_tail.get((b[6], b[7]), bytes(3)))
         elif c == 0x26:
             self.mode, self.fil = b[6], b[8]
             self._ok()
@@ -980,9 +1053,15 @@ class App(tk.Tk):
         self.slider_busy = {"wpm": False, "pct": False}
         self.mode = None
         self.mode_sent = 0
+        self.fil = None              # 今のフィルター（FIL1〜3）。CW と CW-R を切り替えるときに引き継ぐ
         self.width_idx = None
         self.width_sent = 0
         self.width_busy = False
+        # バンドスタック（v0.6.0）。使用中がどれかは CI-V で読めないので、このソフトが覚える。使用中のものは、離れるときに書く（v0.7.0）
+        self.stacks = {}             # バンド番号 → 3 つ（{hz, mode, fil, data, raw}。raw は無線機に入っている中身。読めない・バンドの外は None）
+        self.in_use = {}             # バンド番号 → 使用中の番号（0〜2）。分からないバンドは入れない
+        self.stack_busy = self.stack_again = False
+        self.moving = False          # 周波数を移す命令の返事を待っている（まだ使用中のスタックに写さない）
 
     # ---------------- 言語
     def t(self, key, **kw):
@@ -1114,165 +1193,220 @@ class App(tk.Tk):
         self.load_depth = max(0, self.load_depth + d)
         self.post(self.show_state)
 
-    # ---------------- 画面を作る（並びは CW最小限 FTDX10 と同じ: 左上 接続、右上 RIT、左下 CW・送信パワー と フィルター、右下 状態とつまみ）
+    # ---------------- 画面を作る（並びは CW最小限 FTDX10 v2.9.0 と同じ: 左は上から 接続・CW と送信パワー・フィルター・RIT、右は 周波数とつまみ・モード）
     def build(self):
-        big = ("Yu Gothic UI", 12, "bold")
+        pad = {"padx": 8, "pady": 4}
         top = ttk.Frame(self)
-        top.pack(fill="x", padx=8, pady=(6, 2))
+        top.pack(fill="x", padx=8, pady=(6, 0))
         # 電源のボタン（CW最小限 FTDX10 と同じ場所・色。入っているときは緑の「電源を切る」）
-        self.power_btn = tk.Button(top, width=13, font=("Yu Gothic UI", 10, "bold"), command=self.power_pressed)
+        self.power_btn = tk.Button(top, width=13, font=FONT_ITEM, command=self.power_pressed)
         self.power_btn.pack(side="left", padx=(0, 10))
-        self.tw(ttk.Label(top, font=("Yu Gothic UI", 15, "bold")), "app_name").pack(side="left")
-        self.tw(ttk.Button(top, command=self.toggle_lang), "lang_btn").pack(side="right")
+        self.tw(ttk.Label(top, font=FONT_TITLE), "app_name").pack(side="left")
+        self.tw(ttk.Button(top, width=10, command=self.toggle_lang), "lang_btn").pack(side="right")
 
         body = ttk.Frame(self)
-        body.pack(fill="both", padx=6)
+        body.pack(fill="both")
+        for c in (0, 1):   # 左右の列を同じ幅にする
+            body.columnconfigure(c, weight=1, uniform="half")
         left = ttk.Frame(body)
         left.grid(row=0, column=0, sticky="nsew")
+        left.columnconfigure(0, weight=1)
         right = ttk.Frame(body)
-        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
 
         # 接続
         cf = self.tw(ttk.LabelFrame(left), "sec_conn")
-        cf.pack(fill="x", pady=3)
-        self.tw(ttk.Label(cf), "port").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        cf.grid(row=0, column=0, sticky="ew", **pad)
+        cf.columnconfigure(1, weight=1)
+        self.tw(ttk.Label(cf, font=FONT_ITEM), "port").grid(row=0, column=0, sticky="w", padx=8, pady=3)
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(cf, textvariable=self.port_var, width=30, state="readonly")
-        self.port_box.grid(row=0, column=1, padx=4)
+        self.port_box.grid(row=0, column=1, sticky="ew", padx=8)
         self.port_box.bind("<<ComboboxSelected>>", lambda e: self.port_chosen())
         self.refresh_btn = self.tw(ttk.Button(cf, command=self.refresh_ports, width=10), "refresh")
-        self.refresh_btn.grid(row=0, column=2, padx=4)
-        self.tw(ttk.Label(cf), "baud").grid(row=1, column=0, sticky="w", padx=6, pady=3)
+        self.refresh_btn.grid(row=0, column=2, padx=8)
+        self.tw(ttk.Label(cf, font=FONT_ITEM), "baud").grid(row=1, column=0, sticky="w", padx=8, pady=3)
+        row = ttk.Frame(cf)
+        row.grid(row=1, column=1, sticky="ew", padx=8)
         self.baud_var = tk.StringVar(value=str(self.settings.get("baud") if self.settings.get("baud") in BAUDS else 115200))
-        self.baud_box = ttk.Combobox(cf, textvariable=self.baud_var, values=[str(b) for b in BAUDS], width=9, state="readonly")
-        self.baud_box.grid(row=1, column=1, sticky="w", padx=4)
+        self.baud_box = ttk.Combobox(row, textvariable=self.baud_var, values=[str(b) for b in BAUDS], width=8, state="readonly")
+        self.baud_box.pack(side="left")
+        self.demo_btn = self.tw(ttk.Button(row, command=lambda: self.start_connect(demo=True), width=10), "demo")
+        self.demo_btn.pack(side="right")
         self.conn_btn = ttk.Button(cf, command=self.toggle_connect, width=10)
-        self.conn_btn.grid(row=1, column=2, padx=4)
-        self.demo_btn = self.tw(ttk.Button(cf, command=lambda: self.start_connect(demo=True), width=10), "demo")
-        self.demo_btn.grid(row=2, column=2, padx=4, pady=(0, 4))
-        self.tw(ttk.Label(cf, foreground="#666"), "port_hint").grid(row=2, column=0, columnspan=2, sticky="w", padx=6)
+        self.conn_btn.grid(row=1, column=2, padx=8)
+        self.tw(ttk.Label(cf, foreground="#666"), "port_hint").grid(row=2, column=0, columnspan=3, sticky="w", padx=8)
         # 中継（仮想 COM。CTESTWIN などのログソフトを、このソフトを通して無線機につなぐ。FTDX10 版と同じ）
         self.relay_on_var = tk.BooleanVar(value=bool(self.settings.get("relay_on", False)))
         self.tw(ttk.Checkbutton(cf, variable=self.relay_on_var, command=self.relay_changed), "relay").grid(
-            row=3, column=0, sticky="w", padx=6, pady=3)
+            row=3, column=0, sticky="w", padx=8, pady=3)
         self.relay_port_var = tk.StringVar()
         self.relay_box = ttk.Combobox(cf, textvariable=self.relay_port_var, width=30, state="readonly")
-        self.relay_box.grid(row=3, column=1, padx=4)
+        self.relay_box.grid(row=3, column=1, sticky="ew", padx=8)
         self.relay_box.bind("<<ComboboxSelected>>", lambda e: self.relay_changed(True))
         self.relay_lbl = ttk.Label(cf, text="", width=10)
-        self.relay_lbl.grid(row=3, column=2, padx=4)
-        self.tw(ttk.Label(cf, foreground="#666"), "relay_hint").grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 4))
+        self.relay_lbl.grid(row=3, column=2, padx=8)
+        self.tw(ttk.Label(cf, foreground="#666"), "relay_hint").grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
         self.refresh_ports()
 
         # CW・送信パワー
         wf = self.tw(ttk.LabelFrame(left), "sec_cwpwr")
-        wf.pack(fill="x", pady=3)
-        self.wpm_lbl = ttk.Label(wf, font=big)
-        self.wpm_lbl.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 0))
+        wf.grid(row=1, column=0, sticky="ew", **pad)
+        wf.columnconfigure(1, weight=1)
+        self.wpm_lbl = ttk.Label(wf, font=FONT_ITEM)
+        self.wpm_lbl.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 0))
         self.wpm_scale = self.make_scale(wf, 6, 48, 1, lambda v: self.slider_moved("wpm", v),
                                          lambda: self.slider_pressed("wpm"), lambda: self.slider_released("wpm"))
         self.wpm_scale.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8)
-        self.tw(ttk.Label(wf, font=big), "bk").grid(row=2, column=0, sticky="w", padx=8, pady=6)
+        self.tw(ttk.Label(wf, font=FONT_ITEM), "bk").grid(row=2, column=0, sticky="w", padx=8, pady=(4, 2))
         row = ttk.Frame(wf)
-        row.grid(row=2, column=1, sticky="w")
+        row.grid(row=2, column=1, sticky="w", padx=8, pady=(4, 2))
         self.bk_btns = []
         for i, name in enumerate(["OFF", "SEMI", "FULL"]):
-            btn = tk.Button(row, text=name, width=6, font=("Yu Gothic UI", 10, "bold"), command=lambda i=i: self.send_cw("bk", i))
-            btn.pack(side="left", padx=1)
+            btn = tk.Button(row, text=name, width=8, font=FONT_ITEM, command=lambda i=i: self.send_cw("bk", i))
+            btn.pack(side="left", padx=(0, 1))
             self.bk_btns.append(btn)
         self.btn_bg = self.bk_btns[0].cget("bg")
-        self.tw(ttk.Label(wf, font=big), "keytype").grid(row=3, column=0, sticky="w", padx=8, pady=(0, 6))
+        self.tw(ttk.Label(wf, font=FONT_ITEM), "keytype").grid(row=3, column=0, sticky="w", padx=8)
         row = ttk.Frame(wf)
-        row.grid(row=3, column=1, sticky="w", pady=(0, 6))
+        row.grid(row=3, column=1, sticky="w", padx=8)
         self.key_btns = []
         for i in range(3):
-            btn = self.tw(tk.Button(row, width=8, command=lambda i=i: self.send_cw("key", i)), f"key{i}")
-            btn.pack(side="left", padx=1)
+            btn = self.tw(tk.Button(row, width=8, font=FONT_ITEM, command=lambda i=i: self.send_cw("key", i)), f"key{i}")
+            btn.pack(side="left", padx=(0, 1))
             self.key_btns.append(btn)
-        ttk.Separator(wf).grid(row=4, column=0, columnspan=2, sticky="ew", padx=6, pady=4)
-        self.pwr_lbl = ttk.Label(wf, font=big)
-        self.pwr_lbl.grid(row=5, column=0, columnspan=2, sticky="w", padx=8)
+        ttk.Separator(wf).grid(row=4, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 4))
+        row = ttk.Frame(wf)
+        row.grid(row=5, column=0, columnspan=2, sticky="ew", padx=8)
+        self.pwr_lbl = ttk.Label(row, font=FONT_ITEM)
+        self.pwr_lbl.pack(side="left")
+        self.model_box = ttk.Combobox(row, width=20, state="readonly")
+        self.model_box.pack(side="right")
+        self.model_box.bind("<<ComboboxSelected>>", self.model_changed)
+        self.tw(ttk.Label(row), "model").pack(side="right", padx=4)
         self.pwr_scale = self.make_scale(wf, 0, 100, 1, lambda v: self.slider_moved("pct", v),
                                          lambda: self.slider_pressed("pct"), lambda: self.slider_released("pct"))
-        self.pwr_scale.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8)
+        self.pwr_scale.grid(row=6, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 0))
         row = ttk.Frame(wf)
-        row.grid(row=7, column=0, columnspan=2, sticky="w", padx=8, pady=3)
+        row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 5))
         self.w_btns = []
         for _ in range(5):
-            btn = tk.Button(row, width=5, command=lambda b=len(self.w_btns): self.press_w(b))
-            btn.pack(side="left", padx=1)
+            btn = ttk.Button(row, width=5, command=lambda b=len(self.w_btns): self.press_w(b))
+            btn.pack(side="left", padx=1, fill="x", expand=True)
             self.w_btns.append(btn)
-        row = ttk.Frame(wf)
-        row.grid(row=8, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 6))
-        self.tw(ttk.Label(row), "model").pack(side="left")
-        self.model_box = ttk.Combobox(row, width=28, state="readonly")
-        self.model_box.pack(side="left", padx=4)
-        self.model_box.bind("<<ComboboxSelected>>", self.model_changed)
 
         # フィルター
         ff = self.tw(ttk.LabelFrame(left), "sec_fil")
-        ff.pack(fill="x", pady=3)
-        self.width_lbl = ttk.Label(ff, font=big)
-        self.width_lbl.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 0))
+        ff.grid(row=2, column=0, sticky="ew", **pad)
+        ff.columnconfigure(1, weight=1)
+        self.width_lbl = ttk.Label(ff, font=FONT_ITEM)
+        self.width_lbl.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 0))
         self.width_scale = self.make_scale(ff, 0, 40, 1, self.width_moved, self.width_pressed, self.width_released)
         self.width_scale.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8)
         self.width_min = ttk.Label(ff, foreground="#666")
-        self.width_min.grid(row=2, column=0, sticky="w", padx=8, pady=(0, 4))
+        self.width_min.grid(row=2, column=0, sticky="w", padx=8, pady=(0, 2))
         self.width_max_lbl = ttk.Label(ff, foreground="#666")
-        self.width_max_lbl.grid(row=2, column=1, sticky="e", padx=8, pady=(0, 4))
+        self.width_max_lbl.grid(row=2, column=1, sticky="e", padx=8, pady=(0, 2))
 
         # RIT
-        rf = self.tw(ttk.LabelFrame(right), "sec_rit")
-        rf.pack(fill="x", pady=3)
+        rf = self.tw(ttk.LabelFrame(left), "sec_rit")
+        rf.grid(row=3, column=0, sticky="ew", **pad)
         row = ttk.Frame(rf)
-        row.pack(fill="x", padx=8, pady=4)
-        self.rit_val = ttk.Label(row, text=fmt_offset(0), width=10, font=("Yu Gothic UI", 15, "bold"))
+        row.pack(fill="x", padx=8, pady=(2, 4))
+        self.rit_val = ttk.Label(row, text=fmt_offset(0), width=9, font=FONT_VALUE)
         self.rit_val.pack(side="left")
-        self.rit_btn = tk.Button(row, width=8, font=("Yu Gothic UI", 11, "bold"), command=self.press_rit)
-        self.rit_btn.pack(side="left", padx=10)
+        self.rit_btn = tk.Button(row, width=8, font=FONT_ITEM, command=self.press_rit)
+        self.rit_btn.pack(side="left", padx=(16, 0))
         self.x10_var = tk.BooleanVar(value=bool(self.settings.get("x10", False)))
-        self.tw(ttk.Checkbutton(row, variable=self.x10_var, command=self.toggle_x10), "x10").pack(side="left", padx=6)
+        self.tw(ttk.Checkbutton(row, variable=self.x10_var, command=self.toggle_x10), "x10").pack(side="left", padx=(24, 0))
         # 目盛りの数字は Scale 自身に書かせる（自分で並べると、0 が真ん中からずれた。0.4.5）
-        self.rit_scale = self.make_scale(rf, -RIT_MAX, RIT_MAX, 10, self.rit_moved, self.rit_pressed, self.rit_released, length=420)
+        self.rit_scale = self.make_scale(rf, -RIT_MAX, RIT_MAX, 10, self.rit_moved, self.rit_pressed, self.rit_released)
         self.rit_scale.pack(fill="x", padx=8)
         self.set_rit_range()
-        self.tw(ttk.Label(rf, foreground="#666", wraplength=430, justify="left"), "rit_note").pack(anchor="w", padx=8, pady=(2, 6))
+        self.tw(ttk.Label(rf, foreground="#666"), "rit_note").pack(anchor="w", padx=8, pady=(0, 4))
 
-        # 状態とつまみ
+        # 周波数とつまみ
         sf = self.tw(ttk.LabelFrame(right), "sec_state")
-        sf.pack(fill="both", expand=True, pady=3)
+        sf.grid(row=0, column=0, sticky="nsew", **pad)
+        sf.rowconfigure(0, weight=1)
+        sf.columnconfigure(1, weight=1)
         info = ttk.Frame(sf)
-        info.grid(row=0, column=0, sticky="nw", padx=8, pady=6)
+        info.grid(row=0, column=0, sticky="w", padx=(8, 0))
         # RIT は受信だけをずらすので、ダイヤルの周波数 = 送信、ダイヤル + RIT の量 = 受信
         # （2026-11-23 ユーザーの希望。FTDX10 版の「受信」「送信」の 2 段にならった）
-        self.tw(ttk.Label(info), "tx_freq").pack(anchor="w")
-        self.freq_lbl = tk.Label(info, text="--.---.--- Hz", font=("Consolas", 22, "bold"))
+        # 数字の幅は 1200 MHz 帯の桁数（15 文字）に固定する（バンドを変えても画面の幅が動かないように）
+        self.tw(ttk.Label(info, font=FONT_ITEM), "tx_freq").pack(anchor="w")
+        self.freq_lbl = ttk.Label(info, text="--.---.--- Hz", width=15, font=FONT_FREQ)
         self.freq_lbl.pack(anchor="w")
-        self.mode_lbl = ttk.Label(info, text="", font=("Yu Gothic UI", 12))
-        self.mode_lbl.pack(anchor="w", pady=(0, 6))
-        self.tw(ttk.Label(info), "rx_freq").pack(anchor="w")
-        self.rx_lbl = tk.Label(info, text="--.---.--- Hz", font=("Consolas", 22, "bold"))
+        self.tw(ttk.Label(info, font=FONT_ITEM), "rx_freq").pack(anchor="w", pady=(28, 0))
+        self.rx_lbl = ttk.Label(info, text="--.---.--- Hz", width=15, font=FONT_FREQ)
         self.rx_lbl.pack(anchor="w")
-        self.rit_info = ttk.Label(info, text="", font=("Yu Gothic UI", 11))
+        self.rit_info = ttk.Label(info, text="", font=FONT_ITEM)
         self.rit_info.pack(anchor="w")
-        self.lock_lbl = tk.Label(info, text="", fg="#c62828")
-        self.lock_lbl.pack(anchor="w", pady=(8, 0))
-        self.loading_lbl = tk.Label(info, text="", fg="#b35900")
-        self.loading_lbl.pack(anchor="w")
-        self.knob = Knob(sf, 200, self.on_knob, on_start=self.knob_start, on_release=self.flush)
+        # 数字をクリックすると、その場が入力欄になる。右クリックは「貼り付け」（v0.5.0）
+        self.freq_editing = None   # 入力中の欄（"tx"・"rx"）
+        self.freq_entry = tk.Entry(info, font=FONT_FREQ, width=12)
+        self.freq_entry.bind("<Return>", lambda e: self.freq_edit_done())
+        self.freq_entry.bind("<KP_Enter>", lambda e: self.freq_edit_done())
+        self.freq_entry.bind("<Escape>", lambda e: self.freq_edit_close())
+        self.freq_entry.bind("<Button-3>", self.freq_menu_open)
+        self.freq_menu = tk.Menu(self, tearoff=False)
+        self.freq_menu.add_command(command=self.freq_paste)
+        for w, which in ((self.freq_lbl, "tx"), (self.rx_lbl, "rx")):
+            w.bind("<Button-1>", lambda e, k=which: self.freq_edit_open(k))
+            w.bind("<Button-3>", lambda e, k=which: self.freq_menu_open(e, k))
+        self.knob = Knob(sf, KNOB_SIZE, self.on_knob, on_start=self.knob_start, on_release=self.flush)
         self.knob.grid(row=0, column=1, padx=8, pady=6)
+        # バンドスタック（v0.6.0 ユーザーの希望）: 行がバンド、列が無線機の画面の左・中央・右
+        tf = ttk.Frame(sf)
+        tf.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 8))
+        tf.columnconfigure(0, minsize=44)
+        for c in (1, 2, 3):
+            tf.columnconfigure(c, weight=1, uniform="stack")
+        self.tw(ttk.Label(tf, font=FONT_ITEM), "stack").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 3))
+        self.reread_btn = self.tw(ttk.Button(tf, width=10, command=lambda: self.read_stacks(True)), "reread")
+        self.reread_btn.grid(row=0, column=3, sticky="e", pady=(0, 3))
+        self.stack_btns = {}
+        for n, b in enumerate(BANDS):
+            ttk.Label(tf, text=b["name"], font=FONT_ITEM).grid(row=n + 1, column=0, sticky="w")
+            for i in range(3):
+                btn = tk.Button(tf, text="--", width=1, font=FONT_ITEM, command=lambda c=b["code"], i=i: self.press_stack(c, i))
+                btn.grid(row=n + 1, column=i + 1, sticky="ew", padx=(0, 1), pady=(0, 1))
+                self.stack_btns[b["code"], i] = btn
+        # 知らせ（ロック・読み取り中）は、出ても並びが動かないように 1 行分の場所をいつも空けておく
         row = ttk.Frame(sf)
-        row.grid(row=1, column=0, columnspan=2, sticky="e", padx=8, pady=(0, 6))
-        self.tw(ttk.Label(row), "step").pack(side="left", padx=4)
-        self.step_ts_btn = tk.Button(row, width=11, command=lambda: self.press_step(True))
-        self.step_ts_btn.pack(side="left")
-        self.step_fine_btn = tk.Button(row, width=7, text=f"{FINE_HZ} Hz", command=lambda: self.press_step(False))
-        self.step_fine_btn.pack(side="left", padx=2)
+        row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8)
+        self.lock_lbl = ttk.Label(row, text="", foreground="#c62828")
+        self.lock_lbl.pack(side="left")
+        self.loading_lbl = ttk.Label(row, text="", foreground="#b35900")
+        self.loading_lbl.pack(side="right")
+        row = ttk.Frame(sf)
+        row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 8))
+        self.tw(ttk.Label(row, font=FONT_ITEM), "step").pack(side="left", padx=(0, 8))
+        self.step_ts_btn = tk.Button(row, width=11, font=FONT_ITEM, command=lambda: self.press_step(True))
+        self.step_ts_btn.pack(side="left", padx=(0, 1))
+        self.step_fine_btn = tk.Button(row, width=8, font=FONT_ITEM, text=f"{FINE_HZ} Hz", command=lambda: self.press_step(False))
+        self.step_fine_btn.pack(side="left")
+
+        # モード（v0.5.0 ユーザーの希望。つないだだけでは切り替えない）
+        mf = self.tw(ttk.LabelFrame(right), "sec_mode")
+        mf.grid(row=1, column=0, sticky="ew", **pad)
+        row = ttk.Frame(mf)
+        row.pack(fill="x", padx=8, pady=6)
+        self.mode_btns = {}
+        for name, code in CW_MODES:
+            btn = tk.Button(row, text=name, width=8, font=FONT_ITEM, command=lambda c=code: self.press_mode(c))
+            btn.pack(side="left", padx=(0, 1))
+            self.mode_btns[code] = btn
+        self.mode_lbl = ttk.Label(row, text="", font=FONT_ITEM)
+        self.mode_lbl.pack(side="left", padx=10)
 
         self.msg_var = tk.StringVar()
-        ttk.Label(self, textvariable=self.msg_var, wraplength=900).pack(fill="x", padx=10, pady=(2, 8))
+        ttk.Label(self, textvariable=self.msg_var, wraplength=900).pack(fill="x", padx=10, pady=(2, 6))
 
-    def make_scale(self, parent, lo, hi, res, on_move, on_press, on_release, length=330):
+    def make_scale(self, parent, lo, hi, res, on_move, on_press, on_release, length=300):
         s = tk.Scale(parent, from_=lo, to=hi, orient="horizontal", resolution=res, showvalue=0,
                      length=length, takefocus=0, command=lambda v: on_move(int(float(v))))
         s.bind("<ButtonPress-1>", lambda e: on_press())
@@ -1453,6 +1587,7 @@ class App(tk.Tk):
         else:
             self.say("m_connected", port=port, baud=baud)
         self.update_controls()
+        self.read_stacks()
         if self.relay_on_var.get():
             self.start_relay()
 
@@ -1475,6 +1610,8 @@ class App(tk.Tk):
 
     def disconnect(self, key="m_closed", **kw):
         link = self.link
+        if key == "m_closed":
+            self.write_stacks()
         if key != "m_power_off":
             self.closing = False     # 閉じる途中でも、ほかの理由で切ったら「電源を切ってから閉じる」はやめる
         self.connecting = False
@@ -1518,6 +1655,7 @@ class App(tk.Tk):
                 return
             if g != self.gen or not self.link or self.power_busy:   # 窓が出ている間に接続が切れた
                 return
+        self.write_stacks()
         self.power_busy = "off"
         self.update_controls()
         self.say("m_powering_off")
@@ -1713,10 +1851,20 @@ class App(tk.Tk):
             if hz == self.cur_hz and self.step:
                 return
             band_changed = band_of(hz) is not band_of(self.cur_hz)
+            # 無線機（またはログソフト）でバンドが変わった: 無線機は出たバンドの設定をスタックにしまうので、読み直す
+            # 同じバンドの別のスタックを選んだらしいときも同じ
+            radio_band = band_changed and self.polling and self.cur_hz or self.radio_picked(hz, None)
+            if radio_band:
+                self.in_use = {}
+            first = not self.cur_hz
             self.cur_hz = hz
+            if first:
+                self.match_stack()   # スタックのほうを先に読み終えていたとき
             self.show_state()
             if band_changed:
                 self.show_power()
+            if radio_band:
+                self.read_stacks()
             if not self.step:
                 self.set_step(self.radio_ts or FINE_HZ)
         elif c == 0x10 and n >= 7:
@@ -1748,8 +1896,15 @@ class App(tk.Tk):
         elif c == 0x14 and f[5] == 0x0A and n >= 9:
             self.on_radio_cw("pct", raw_to_pct(bcd2_to_num(f[6:8])))
         elif c in (0x04, 0x01) and n >= 7:
+            if n >= 8 and now() - self.mode_sent >= 1.5:
+                self.fil = f[6]
             if now() - self.mode_sent >= 1.5 and f[5] != self.mode:
+                picked = self.radio_picked(self.cur_hz, f[5])
+                if picked:
+                    self.in_use = {}
                 self.mode = f[5]
+                if picked:
+                    self.read_stacks()
                 self.width_idx = None   # モードが変わったら幅を読み直す
                 self.show_state()
                 self.show_width()
@@ -1782,11 +1937,18 @@ class App(tk.Tk):
         self.show_rit()
         self.show_cw()
         self.show_width()
+        if not self.link:
+            self.freq_edit_close()
 
     def show_state(self):
         on = bool(self.link)
         self.freq_lbl.config(text=f"{fmt_freq(self.cur_hz)} Hz" if on and self.cur_hz else "--.---.--- Hz")
         self.mode_lbl.config(text=MODE_NAMES.get(self.mode, "") if on and self.mode is not None else "")
+        for code, b in self.mode_btns.items():
+            lit = on and self.mode == code
+            self.enable(b, on and self.mode is not None)
+            b.config(bg=GREEN if lit else self.btn_bg, fg="white" if lit else "black", relief="sunken" if lit else "raised",
+                     activebackground=GREEN if lit else self.btn_bg, activeforeground="white" if lit else "black")
         self.lock_lbl.config(text=self.t("locked") if on and self.locked else "")
         self.loading_lbl.config(text=self.t("loading") if on and self.load_depth > 0 else "")
         self.knob.set_enabled(on and not self.locked)
@@ -1795,6 +1957,8 @@ class App(tk.Tk):
             self.enable(b, on and not self.locked)
         self.mark(self.step_ts_btn, on and self.step > FINE_HZ)
         self.mark(self.step_fine_btn, on and self.step == FINE_HZ)
+        self.sync_stack()
+        self.show_stacks()
         self.show_rx_freq()   # ダイヤルが動いたら受信（RIT 込み）も動く
 
     def show_rit(self):
@@ -1817,7 +1981,7 @@ class App(tk.Tk):
         off = self.offset_hz if off is None else off
         hz = self.cur_hz + off if rit else self.cur_hz
         self.rx_lbl.config(text=f"{fmt_freq(hz)} Hz" if on else "--.---.--- Hz",
-                           fg="#c62828" if rit and off else "black")
+                           foreground="#c62828" if rit and off else "black")
         if not on or self.rit_on is None:
             self.rit_info.config(text="")
         elif rit:
@@ -1862,12 +2026,13 @@ class App(tk.Tk):
         else:
             v = f"{pct} %"
         self.pwr_lbl.config(text=self.t("pwr", v=v))
-        ws = W_BUTTONS.get(mx, []) if mx else []
+        # つないでいないときも灰色で出しておく（つないだとき画面の高さが変わらないように。v0.5.0）
+        ws = W_BUTTONS[mx or MODELS[self.model][0x01]]
         for i, b in enumerate(self.w_btns):
             if i < len(ws):
                 b.config(text=f"{ws[i]}W")
-                b.pack(side="left", padx=1)
-                self.enable(b, on)
+                b.pack(side="left", padx=1, fill="x", expand=True)
+                self.enable(b, on and bool(mx))
             else:
                 b.pack_forget()
 
@@ -1917,13 +2082,15 @@ class App(tk.Tk):
             self.set_step(self.radio_ts or FINE_HZ)
 
     def on_knob(self, n):
-        if not self.link or self.locked or not self.cur_hz or not self.step or self.load_depth:
+        if not self.link or self.locked or not self.cur_hz or not self.step or self.load_depth or self.moving:
             return
         self.tune_to(jround(self.cur_hz / self.step) * self.step + n * self.step, False)
 
     def tune_to(self, hz, now_flag):
         hz = max(100_000_000, min(1_310_000_000, hz))
         changed = band_of(hz) is not band_of(self.cur_hz)
+        if changed:
+            self.write_stacks()
         self.cur_hz = self.pending_hz = hz
         self.show_state()
         if changed:
@@ -1945,6 +2112,354 @@ class App(tk.Tk):
         self.pending_hz = 0
         self.quiet_until = now() + 0.8
         self.cmd(civ(0x05, *hz_to_bcd(hz)))
+
+    # ---------------- モードのボタン・周波数の入力（v0.5.0）
+    def set_and_check(self, data, done):
+        """設定の命令を送り、無線機の返事を待って done(OK か) を画面の糸で呼ぶ。"""
+        g = self.gen
+
+        def job():
+            link = self.link
+            if link:
+                link.wait_acks(ACK_WAIT)   # 前の命令への OK と取り違えないように
+            r = self.send_wait(data, 1.0, lambda f: f[2] == CTRL_ADDR and f[4] in (0xFA, 0xFB))
+            self.post(lambda: done(bool(r) and r[4] == 0xFB) if self.alive(g) else None)
+        self.run(job)
+
+    def press_mode(self, code):
+        """CW・CW-R のボタン。つないだだけでは切り替えない（押したときだけ送る）。"""
+        if not self.link or self.mode is None or code == self.mode or self.moving:
+            return
+        name = MODE_NAMES[code]
+        cw = {c for _, c in CW_MODES}
+        # CW ⇔ CW-R ではフィルターの番号を引き継ぐ。ほかのモードからは付けずに送り、無線機に選ばせる
+        fil = [self.fil] if self.mode in cw and self.fil in (1, 2, 3) else []
+        self.mode = code
+        self.mode_sent = now()
+        self.width_idx = None
+        self.show_state()
+        self.show_width()
+        self.say("m_mode", v=name)
+
+        def done(ok):
+            if not ok:
+                self.mode_sent = 0   # すぐ無線機の今のモードに合わせ直す
+            self.say("m_mode_ok" if ok else "m_mode_ng", v=name)
+            self.cmd(civ(0x04), read=True)
+            if ok:
+                self.cmd(civ(0x1A, 0x03), read=True)
+        self.set_and_check(civ(0x06, code, *fil), done)
+
+    def freq_shown(self, which):
+        """which: "tx"（ダイヤルの周波数）・"rx"（RIT でずらした分を入れた周波数）"""
+        return self.cur_hz + (self.offset_hz if which == "rx" and self.rit_on else 0)
+
+    def freq_edit_open(self, which):
+        """送信・受信の数字をクリックすると、その場が入力欄になる（POTA のスポットなどの周波数を貼り付けるため）。"""
+        if not self.link or not self.polling or not self.cur_hz or self.locked:
+            return
+        self.freq_editing = which
+        self.freq_entry.delete(0, "end")
+        self.freq_entry.insert(0, fmt_freq(self.freq_shown(which)))
+        self.freq_entry.place(in_=self.freq_lbl if which == "tx" else self.rx_lbl, x=-3, y=0, relheight=1.0, relwidth=1.0, width=6)
+        self.freq_entry.lift()
+        self.freq_entry.focus_set()
+        self.freq_entry.select_range(0, "end")   # そのまま打つ・貼り付けると、今の数字と入れ替わる
+        self.freq_entry.icursor("end")
+        self.say("m_freq_edit")
+
+    def freq_menu_open(self, e, which=None):
+        if which and self.freq_editing != which:
+            self.freq_edit_open(which)
+        if not self.freq_editing:   # つないでいない
+            return
+        try:
+            self.clipboard_get()
+            state = "normal"
+        except tk.TclError:   # 空、または文字ではない（画像など）
+            state = "disabled"
+        self.freq_menu.entryconfig(0, label=self.t("paste"), state=state)
+        try:
+            self.freq_menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.freq_menu.grab_release()
+
+    def freq_paste(self):
+        """入力欄の中身を、コピーした文字に入れ替える（決定は Enter）。"""
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if not self.freq_editing:
+            return
+        self.freq_entry.delete(0, "end")
+        self.freq_entry.insert(0, text)
+        self.freq_entry.focus_set()
+
+    def freq_edit_close(self):
+        if not self.freq_editing:
+            return
+        self.freq_editing = None
+        self.freq_entry.place_forget()
+        self.focus_set()
+        if self.last_msg[0] in ("m_freq_edit", "m_freq_bad"):   # 案内を残さない
+            self.say("blank")
+
+    def freq_edit_done(self):
+        """Enter: 読めたら、その周波数に移る（モードは変えない）。だめなら送らずに入力欄を残す。
+        受信の数字に入れたときは、受信がその周波数になるように、ダイヤルを RIT の分だけ戻した周波数にする。"""
+        which = self.freq_editing
+        if not which or not self.link or self.locked or self.moving:
+            return
+        hz = parse_freq(self.freq_entry.get())
+        dial = hz - (self.freq_shown(which) - self.cur_hz) if hz else None
+        if not dial or not band_of(dial):
+            self.say("m_freq_bad")
+            return
+        if self.flush_job:   # つまみの送り残しで、入れた周波数を上書きしない
+            self.after_cancel(self.flush_job)
+            self.flush_job = None
+        self.pending_hz = 0
+        changed = band_of(dial) is not band_of(self.cur_hz)
+        if changed:
+            self.write_stacks()
+        old = self.cur_hz
+        self.cur_hz = dial
+        self.moving = True
+        self.quiet_until = now() + 1.5
+        self.freq_edit_close()
+        self.show_state()
+        if changed:
+            self.show_power()
+
+        def done(ok):
+            self.moving = False
+            if not ok and self.cur_hz == dial:
+                self.cur_hz = old
+                self.quiet_until = 0   # すぐ無線機の今の周波数に合わせ直す
+            self.show_state()
+            self.show_power()
+            self.say("m_freq_set" if ok else "m_freq_ng", v=fmt_freq(hz))
+        self.set_and_check(civ(0x05, *hz_to_bcd(dial)), done)
+
+    # ---------------- バンドスタック（v0.6.0）
+    def read_stacks(self, tell=False):
+        """3 バンド × 3 つを無線機から読む（送る糸で。いつもの読み出しは終わるまで待つ）。tell: 読み直すボタン"""
+        if not self.link or not self.polling:
+            return
+        if self.stack_busy:
+            self.stack_again = True
+            return
+        self.stack_busy = True
+        self.show_stacks()
+        g = self.gen
+
+        def job():
+            link = self.link
+            if link:
+                link.wait_acks(ACK_WAIT)
+            got = {}
+            for b in BANDS:
+                got[b["code"]] = [None] * 3
+                for i in range(3):
+                    f = None
+                    for _ in range(2):   # 遅れて届いた別の命令への「できません」のこともあるので、1 回だけ読み直す
+                        if not self.alive(g):
+                            return
+                        f = self.send_wait(civ(0x1A, 0x01, b["code"], i + 1), STACK_WAIT)
+                        if f and f[4] == 0x1A:
+                            break
+                    if f is None:        # 返事が無い: 長く待たせないように、残りは読まない
+                        self.post(lambda: self.stacks_read(g, None, tell))
+                        return
+                    if f[4] == 0x1A and len(f) >= 17:
+                        hz = bcd_to_hz(f[8:13])
+                        if b["lo"] <= hz <= b["hi"]:
+                            got[b["code"]][i] = {"hz": hz, "mode": f[13], "fil": f[14], "data": f[15],
+                                                   "raw": bytes(f[8:-1])}
+            self.post(lambda: self.stacks_read(g, got, tell))
+        self.run(job)
+
+    def stacks_read(self, g, got, tell):
+        if g != self.gen or not self.link:
+            return
+        self.stack_busy = False
+        if self.stack_again:
+            self.stack_again = False
+            self.read_stacks(tell)
+            return
+        if got is None:
+            self.say("m_stack_fail")
+        else:
+            self.stacks = got
+            self.in_use = {}
+            self.match_stack()
+            if tell:
+                self.say("m_stack_read")
+        self.show_stacks()
+
+    def match_stack(self):
+        """今の周波数と同じものがあれば、それを使用中とみなす（モードも同じものを先に）。無ければ分からない"""
+        b = band_of(self.cur_hz)
+        lst = self.stacks.get(b["code"], []) if b and not self.moving else []
+        same = [i for i, e in enumerate(lst) if e and e["hz"] == self.cur_hz]
+        if same:
+            self.in_use[b["code"]] = min(same, key=lambda i: lst[i]["mode"] != self.mode)
+
+    def sync_stack(self):
+        """使用中のスタックのボタンに、今の周波数・モードを写す（ほかへ移って戻ると、続きの周波数になる。無線機に書くのは write_stacks）。"""
+        b = band_of(self.cur_hz) if self.link else None
+        i = self.in_use.get(b["code"]) if b else None
+        if i is None or self.moving or self.mode is None:
+            return
+        e = self.stacks[b["code"]][i]
+        if (e["hz"], e["mode"]) != (self.cur_hz, self.mode) or self.fil not in (None, e["fil"]):
+            self.stacks[b["code"]][i] = {"hz": self.cur_hz, "mode": self.mode, "fil": self.fil or e["fil"],
+                                         "data": e["data"] if e["mode"] == self.mode else 0, "raw": e["raw"]}
+
+    @staticmethod
+    def stack_body(e):
+        """無線機に書く中身。読んだときの中身（raw）の、周波数・モード・フィルター・データモードだけを入れ替える（トーンなどは残す）"""
+        return bytes([*hz_to_bcd(e["hz"]), e["mode"], e["fil"], e["data"]]) + e["raw"][8:]
+
+    def write_stacks(self):
+        """変わったスタックを無線機に書く（v0.7.0 ユーザーの希望。無線機と同じく、使用中のものから離れるときにしまう）。
+        呼ぶのは: ほかのスタック・バンドへ移る前、切断・終了・電源を切る前。戻り値は書く数"""
+        self.sync_stack()
+        link, g = self.link, self.gen
+        items = [(code, i, dict(e)) for code, lst in self.stacks.items() for i, e in enumerate(lst)
+                 if e and e["fil"] in (1, 2, 3) and self.stack_body(e) != e["raw"]] if link and self.polling else []
+        if items:
+            # 切断のときは self.link がもう無いので、link を直に使う（そのあとで link を閉じる仕事が続く）
+            self.run(lambda: self.write_job(link, g, items), g=None)
+        return len(items)
+
+    def write_job(self, link, g, items):
+        link.wait_acks(ACK_WAIT)
+        for code, i, e in items:
+            head, body = civ(0x1A, 0x01, code, i + 1), self.stack_body(e)
+
+            def read():
+                f = link.send_wait(head, STACK_WAIT)
+                return bytes(f[8:-1]) if f and f[4] == 0x1A else None
+            before = read()
+            ok = False
+            if before is not None and before != e["raw"]:
+                # 無線機のほうで変わっていた（無線機の画面でスタックを選んだなど）: つぶさないように書かず、読み直す
+                self.post(lambda: self.stack_conflict(g))
+                return
+            if before is not None:
+                f = link.send_wait(civ(0x1A, 0x01, code, i + 1, *body), STACK_WAIT,
+                                   lambda x: x[2] == CTRL_ADDR and x[4] in (0xFA, 0xFB))
+                # IC-705 では、書けているのに返事が来ないことがあった。返事が無ければ読み直して確かめる
+                ok = f[4] == 0xFB if f else read() == body
+            self.post(lambda code=code, i=i, e=e, body=body, ok=ok: self.stack_written(g, code, i, e, body, ok))
+            if before is None:   # 返事が無い: 長く待たせない
+                return
+
+    def stack_written(self, g, code, i, e, body, ok):
+        if g != self.gen or not self.link:
+            return
+        if not ok:   # 「移りました」の知らせで消えないように、少しあとで出す
+            v = f"{MODE_NAMES.get(e['mode'], '?')} {fmt_stack(e['hz'])}"
+            self.after(1500, lambda: self.say("m_stack_wfail", v=v) if g == self.gen and self.link else None)
+            return
+        cell = self.stacks.get(code, [None] * 3)[i]
+        if cell and cell["raw"] == e["raw"]:
+            cell["raw"] = body
+
+    def stack_conflict(self, g):
+        if g == self.gen and self.link:
+            self.in_use = {}
+            self.read_stacks()
+
+    def radio_picked(self, hz, mode):
+        """無線機の画面で、同じバンドの別のスタックを選んだらしいか（今の周波数・モードが、使用中でない別のスタックとちょうど同じになった）。
+        使用中のものだと思い込んで上書きしないため。ダイヤルを回していて通りかかっただけ（1 目盛り）は除く"""
+        b = band_of(self.cur_hz)
+        use = self.in_use.get(b["code"]) if b else None
+        if use is None or self.moving or not self.polling:
+            return False
+        others = [e for i, e in enumerate(self.stacks[b["code"]]) if e and i != use]
+        if mode is None:
+            jump = abs(hz - self.cur_hz)
+            return jump >= 2000 and jump > self.step * 1.5 and any(e["hz"] == hz for e in others)
+        return any((e["hz"], e["mode"]) == (hz, mode) for e in others)
+
+    def show_stacks(self):
+        on = bool(self.link)
+        cur = band_of(self.cur_hz) if on else None
+        self.enable(self.reread_btn, on and self.polling and not self.stack_busy)
+        for (code, i), btn in self.stack_btns.items():
+            e = self.stacks[code][i] if on and code in self.stacks else None
+            use = bool(e) and self.in_use.get(code) == i
+            lit = use and bool(cur) and cur["code"] == code
+            # 今のバンドの使用中は緑、ほかのバンドで最後に使ったものは水色（無線機の画面の青い四角・水色の枠と同じ意味）
+            btn.config(text=f"{MODE_NAMES.get(e['mode'], '')} {fmt_stack(e['hz'])}" if e else "--",
+                       bg=GREEN if lit else ON_BG if use else self.btn_bg, fg="white" if lit else "black",
+                       activebackground=GREEN if lit else ON_BG if use else self.btn_bg, activeforeground="white" if lit else "black",
+                       relief="sunken" if lit else "raised", state="normal" if e and not self.locked else "disabled")
+
+    def press_stack(self, code, i):
+        """そのスタックの周波数・モードへ移る。"""
+        e = self.stacks.get(code, [None] * 3)[i]
+        cur = band_of(self.cur_hz)
+        if not e or not self.link or self.locked or self.moving or self.stack_busy or self.mode is None:
+            return
+        if cur and cur["code"] == code and self.in_use.get(code) == i:   # もうそこにいる
+            return
+        self.freq_edit_close()
+        if self.flush_job:
+            self.after_cancel(self.flush_job)
+            self.flush_job = None
+        self.pending_hz = 0
+        self.write_stacks()   # 今のスタックをしまってから移る（送る糸の仕事は順に行われる）
+        old = self.cur_hz, self.mode, self.fil, self.in_use.get(code)
+        e = self.stacks[code][i]
+        e = dict(e)
+        self.moving = True
+        self.in_use[code] = i
+        self.cur_hz, self.mode, self.fil = e["hz"], e["mode"], e["fil"]
+        self.width_idx = None
+        self.mode_sent = now()
+        self.quiet_until = now() + 2.5
+        self.update_controls()
+
+        def back():
+            self.cur_hz, self.mode, self.fil = old[:3]
+            if old[3] is None:
+                self.in_use.pop(code, None)
+            else:
+                self.in_use[code] = old[3]
+
+        def end(ok, key, **kw):
+            self.moving = False
+            self.mode_sent = self.quiet_until = 0   # すぐ無線機の今の値を読む
+            b = band_of(self.cur_hz)
+            if ok and b and b["code"] not in self.in_use:   # 移っている間に読み直しが終わり、使用中の印が消えたとき
+                self.match_stack()
+            self.update_controls()
+            self.say(key, **kw)
+            self.cmd(civ(0x04), read=True)
+            self.cmd(civ(0x1A, 0x03), read=True)
+
+        def freq_done(ok):
+            if not ok:
+                back()
+                end(False, "m_freq_ng", v=fmt_freq(e["hz"]))
+                return
+            # 26 00: モード・データモード・フィルターをまとめて（ウェブ版と同じ）
+            self.set_and_check(civ(0x26, 0x00, e["mode"], e["data"], e["fil"]), mode_done)
+
+        def mode_done(ok):
+            name = MODE_NAMES.get(e["mode"], "?")
+            if ok:
+                end(True, "m_stack_move", v=fmt_freq(e["hz"]), m=name)
+            else:   # 周波数は移った。モードは読み直すまで分からないので、スタックに写さないよう前のモードに戻しておく
+                self.in_use.pop(code, None)
+                self.mode, self.fil = old[1], old[2]
+                end(False, "m_mode_ng", v=name)
+        self.set_and_check(civ(0x05, *hz_to_bcd(e["hz"])), freq_done)
 
     # ---------------- RIT
     def press_rit(self):
@@ -2122,7 +2637,7 @@ class App(tk.Tk):
         self.stop_relay()
         if self.link:
             self.disconnect()
-            deadline = now() + 1.5
+            deadline = now() + 3.0   # スタックを書き終えるまで
             while self.pending > 0 and now() < deadline:
                 time.sleep(0.02)
         self.jobs.put(None)
@@ -2195,6 +2710,226 @@ def selftest_knob(k):
         k.on_step, k.on_start, k.on_release, k.acc = keep
 
 
+def selftest_mode_freq(app, fake, wait_until):
+    """モードのボタン・周波数の入力と貼り付け（終わったら元の 144.050.000・CW・RIT OFF に戻す）"""
+    def lit():
+        return [c for c, b in app.mode_btns.items() if str(b.cget("bg")) == GREEN]
+    assert lit() == [0x03]
+    app.press_mode(0x03)   # 今のモードを押しても送らない
+    assert app.last_msg[0] != "m_mode"
+    fake.fil = 2
+    wait_until(lambda: app.fil == 2, 3, "FIL2")
+    app.mode_btns[0x07].invoke()
+    wait_until(lambda: app.last_msg[0] == "m_mode_ok", 3, "CW-R")
+    assert fake.log == [bytes([0x06, 0x07, 0x02])] and fake.mode == 0x07 and lit() == [0x07], fake.log
+    wait_until(lambda: app.width_idx == 9, 3, "width after CW-R")
+    fake.log.clear()
+    fake.mode = 0x01       # 本体で USB に → どちらも消える。CW を押すとフィルターは付けない
+    wait_until(lambda: app.mode == 0x01 and not lit(), 4, "radio USB")
+    fake.refuse = True     # 断られたら、無線機の今のモードに戻る
+    app.press_mode(0x03)
+    wait_until(lambda: app.last_msg[0] == "m_mode_ng" and app.mode == 0x01, 4, "mode refused")
+    fake.refuse = False
+    app.press_mode(0x03)
+    wait_until(lambda: app.last_msg[0] == "m_mode_ok" and fake.mode == 0x03, 3, "CW")
+    assert fake.log == [bytes([0x06, 0x03])] * 2, fake.log
+
+    # 周波数: 入力
+    def enter(which, text):
+        fake.log.clear()
+        app.freq_edit_open(which)
+        app.freq_entry.delete(0, "end")
+        app.freq_entry.insert(0, text)
+        app.freq_edit_done()
+    enter("tx", "7012.5")   # バンドの外: 送らずに欄を残す
+    assert app.freq_editing == "tx" and app.last_msg[0] == "m_freq_bad" and not fake.log
+    app.freq_edit_close()
+    assert not app.freq_editing and app.last_msg[0] == "blank"
+    enter("tx", "433.02")
+    assert not app.freq_editing and app.freq_lbl.cget("text") == "433.020.000 Hz"
+    wait_until(lambda: app.last_msg[0] == "m_freq_set" and fake.hz == 433_020_000, 3, "freq entry")
+    assert fake.mode == 0x03 and len(fake.log) == 1
+    # つまみの送り残しがあっても、入れた周波数になる
+    app.on_knob(3)
+    enter("tx", "144300")
+    wait_until(lambda: app.last_msg[0] == "m_freq_set", 3, "freq after knob")
+    end = now() + 2.2
+    wait_until(lambda: now() > end, 4)
+    assert fake.hz == app.cur_hz == 144_300_000 and len(fake.log) == 1, (fake.hz, fake.log)
+    # RIT ON のときに受信へ入れると、受信がその周波数になる
+    fake.rit, fake.off = 1, offset_to_bytes(50)
+    wait_until(lambda: app.rit_on and app.offset_hz == 50, 4, "RIT on")
+    enter("rx", "144.310")
+    wait_until(lambda: fake.hz == 144_309_950, 3, "rx entry")
+    assert app.rx_lbl.cget("text") == "144.310.000 Hz"
+    fake.rit, fake.off = 0, offset_to_bytes(0)
+    wait_until(lambda: app.rit_on is False and app.offset_hz == 0, 4, "RIT off")
+    # 断られたら、無線機の今の周波数に戻る
+    fake.refuse = True
+    enter("tx", "1295")
+    wait_until(lambda: app.last_msg[0] == "m_freq_ng" and app.cur_hz == 144_309_950, 4, "freq refused")
+    fake.refuse = False
+    # 右クリックの貼り付け（中身を入れ替えるだけ。Enter で送る）
+    fake.log.clear()
+    popped = []
+    app.clipboard_get = lambda: " 144.050\n"
+    app.freq_menu.tk_popup = lambda *a: popped.append(a)
+    ev = type("Ev", (), {"x_root": 0, "y_root": 0})()
+    app.freq_menu_open(ev, "rx")
+    assert app.freq_editing == "rx" and popped and app.freq_menu.entrycget(0, "state") == "normal"
+    app.freq_menu.invoke(0)
+    assert app.freq_entry.get() == "144.050" and not fake.log
+    app.freq_edit_done()
+    del app.clipboard_get, app.freq_menu.tk_popup
+    wait_until(lambda: fake.hz == 144_050_000 and app.last_msg[0] == "m_freq_set", 3, "paste")
+    fake.fil = 1
+    wait_until(lambda: app.fil == 1 and app.width_idx == 16 and now() > app.quiet_until, 5, "back")
+
+
+def selftest_stacks(app, fake, wait_until):
+    """バンドスタック（始まりも終わりも 144.050.000・CW）"""
+    def text(code, i):
+        return app.stack_btns[code, i].cget("text")
+
+    def colors():
+        return {k: str(b.cget("bg")) for k, b in app.stack_btns.items() if str(b.cget("bg")) in (GREEN, ON_BG)}
+
+    def go(code, i):
+        fake.log.clear()
+        app.stack_btns[code, i].invoke()
+        wait_until(lambda: not app.moving, 4, "stack move")
+
+    def settle():   # 読み直しが何周かするまで待つ
+        end = now() + 1.8
+        wait_until(lambda: now() > end, 4)
+    # ここまでの入力のテストで 144 の左に書いたものを、元に戻してから読み直す（「読み直す」では書かない）
+    assert fake.stack_writes >= 1 and fake.stack[1][0][0] != 144_050_000
+    fake.stack[1][0] = [144_050_000, 0x03, 0x01]
+    fake.stack_tail[2, 2] = bytes([0x00, 0x11, 0x08, 0x85, 0x22])   # トーンなど。書いても残ること
+    fake.stack_writes = 0
+    app.read_stacks(True)
+    wait_until(lambda: app.last_msg[0] == "m_stack_read", 4, "reread")
+    assert fake.stack_writes == 0
+    assert [text(1, i) for i in range(3)] == ["CW 144.050.00", "USB 144.279.00", "FM 145.500.00"]
+    assert text(3, 1) == "USB 1294.100.00" and colors() == {(1, 0): GREEN}, colors()
+    fake.log.clear()
+    app.stack_btns[1, 0].invoke()   # 使用中のものを押しても何も送らない
+    assert not app.moving and not fake.log
+    # 別のバンドへ: 周波数、続けてモード
+    go(2, 1)
+    assert [x[0] for x in fake.log] == [0x05, 0x26] and (fake.hz, fake.mode, fake.fil) == (433_000_000, 0x05, 0x01)
+    assert app.last_msg[0] == "m_stack_move" and colors() == {(1, 0): ON_BG, (2, 1): GREEN}
+    settle()
+    assert app.cur_hz == 433_000_000 and app.mode == 0x05 and colors() == {(1, 0): ON_BG, (2, 1): GREEN}
+    # つまみで動かすと使用中のボタンもついてくる。移って戻ると、続きの周波数
+    app.tune_to(433_020_000, True)
+    go(1, 0)
+    assert (fake.hz, fake.mode) == (144_050_000, 0x03) and text(2, 1) == "FM 433.020.00"
+    # 離れるときに、変わったものだけ無線機のスタックに書く
+    assert fake.stack_writes == 1 and fake.stack[2][1] == [433_020_000, 0x05, 0x01], fake.stack
+    assert fake.stack_tail[2, 2] == bytes([0x00, 0x11, 0x08, 0x85, 0x22])
+    go(2, 1)
+    assert fake.hz == 433_020_000 and text(1, 0) == "CW 144.050.00"
+    # 断られたら元のまま
+    settle()
+    fake.refuse = True
+    go(3, 0)
+    assert app.last_msg[0] == "m_freq_ng" and app.cur_hz == 433_020_000 and colors() == {(1, 0): ON_BG, (2, 1): GREEN}
+    assert text(3, 0) == "CW 1295.000.00"
+    fake.refuse = False
+    settle()
+    # 同じバンドの別のもの
+    go(2, 0)
+    assert (fake.hz, fake.mode) == (430_050_000, 0x03) and text(2, 1) == "FM 433.020.00"
+    settle()
+    # 無線機でバンドを変えた（無線機は出たバンドをしまう）→ 読み直す
+    fake.stack[1][2] = [145_600_000, 0x05, 0x01]
+    fake.hz, fake.mode = 144_279_000, 0x01
+    wait_until(lambda: text(1, 2) == "FM 145.600.00" and colors() == {(1, 1): GREEN}, 5, "radio band")
+    assert text(2, 1) == "FM 433.020.00"   # 無線機に残っている
+    settle()
+    assert text(1, 1) == "USB 144.279.00"
+    go(1, 0)
+    fake.lock = 1
+    wait_until(lambda: str(app.stack_btns[1, 1].cget("state")) == "disabled", 3, "stack lock")
+    fake.lock = 0
+    wait_until(lambda: str(app.stack_btns[1, 1].cget("state")) == "normal", 3, "stack unlock")
+    settle()
+    assert fake.stack_writes == 1 and fake.stack[1][0] == [144_050_000, 0x03, 0x01], fake.stack
+    # 無線機の画面で同じバンドの別のスタック（中央）を選んだ → 左を上書きしない
+    fake.hz, fake.mode = 144_279_000, 0x01
+    wait_until(lambda: colors() == {(1, 1): GREEN}, 5, "radio picked")
+    settle()
+    go(2, 0)
+    assert fake.stack_writes == 1 and fake.stack[1][:2] == [[144_050_000, 0x03, 0x01], [144_279_000, 0x01, 0x01]], fake.stack
+    # 同じ周波数でモードだけ違うもの（1295 の CW と FM）を選んだときも
+    go(3, 0)
+    settle()
+    fake.mode = 0x05
+    wait_until(lambda: colors() == {(3, 2): GREEN}, 5, "radio picked same hz")
+    settle()
+    go(1, 0)
+    assert fake.stack_writes == 1 and fake.stack[3][0] == [1_295_000_000, 0x03, 0x01], fake.stack
+    settle()
+    # 書く直前に無線機のほうで変わっていたら書かない
+    app.tune_to(144_060_000, True)
+    fake.stack[1][0] = [144_070_000, 0x03, 0x01]
+    go(2, 0)
+    wait_until(lambda: text(1, 0) == "CW 144.070.00", 3, "conflict")
+    assert fake.stack_writes == 1 and fake.stack[1][0][0] == 144_070_000
+    settle()
+    # 書いても返事が無い → 読んで確かめる。断られた → 知らせる
+    fake.stack_mode = "mute"
+    app.tune_to(430_060_000, True)
+    go(1, 0)
+    assert fake.stack[2][0][0] == 430_060_000 and fake.stack_writes == 2
+    settle()
+    assert app.last_msg[0] == "m_stack_move", app.last_msg
+    fake.stack_mode = "ng"
+    app.tune_to(144_050_000, True)
+    go(2, 0)
+    wait_until(lambda: app.last_msg[0] == "m_stack_wfail", 4, "write refused")
+    fake.stack_mode = ""
+    go(1, 0)   # もう一度離れるときに書き直す
+    assert fake.stack[1][0][0] == 144_050_000 and fake.hz == 144_050_000, (fake.stack, fake.hz)
+    settle()
+
+
+def selftest_stack_end(app):
+    """切断・電源を切る・閉じるときも、動かした周波数を無線機のスタックに書く（別の窓で）"""
+    import tempfile
+
+    def pump(a, cond, what):
+        end = now() + 8
+        while not cond():
+            assert now() < end, "時間切れ: " + what
+            a.update()
+            time.sleep(0.01)
+    a = App(settings_path=os.path.join(tempfile.mkdtemp(), "s.json"))
+    a.withdraw()
+
+    def start(hz):
+        f = FakeIC9700()
+        a.start_connect(fake=f)
+        pump(a, lambda: a.polling and a.in_use.get(1) == 0, "connect")
+        a.tune_to(hz, True)
+        pump(a, lambda: f.hz == hz, "tune")
+        return f
+    f = start(144_061_000)
+    a.disconnect()
+    pump(a, lambda: f.closed and a.pending == 0, "disconnect")
+    assert f.stack[1][0] == [144_061_000, 0x03, 0x01], f.stack
+    f = start(144_062_000)
+    a.power_off(confirm=False)
+    pump(a, lambda: not a.link, "power off")
+    assert not f.power and f.stack[1][0][0] == 144_062_000, f.stack
+    f = start(144_063_000)
+    a.finish_close()
+    assert f.closed and f.stack[1][0][0] == 144_063_000, f.stack
+    a = None
+    gc.collect()
+
+
 def selftest():
     assert hz_to_bcd(144_050_000) == [0x00, 0x00, 0x05, 0x44, 0x01] and bcd_to_hz(hz_to_bcd(1_295_123_450)) == 1_295_123_450
     assert offset_to_bytes(-120) == [0x20, 0x01, 0x01] and bytes_to_offset(offset_to_bytes(-120)) == -120
@@ -2204,6 +2939,12 @@ def selftest():
     assert idx_to_hz(0x03, 9) == 500 and idx_to_hz(0x03, 10) == 600 and idx_to_hz(0x03, 40) == 3600
     assert fmt_width(500) == "500 Hz" and fmt_width(2400) == "2.4 kHz"
     assert fmt_freq(144_050_000) == "144.050.000" and fmt_step(1000) == "1 kHz"
+    for t in ("144.300", "144300", "144300.0", "144,300", "144,300.0 kHz", "144300000", "144.300.000", "144.300.00", " 144.3 MHz\n", "１４４．３００", "144.300.000 Hz"):
+        assert parse_freq(t) == 144_300_000, (t, parse_freq(t))
+    assert [parse_freq(t) for t in ("433.02", "430", "1294.000", "1294000", "1,294,000", "1294.500.000", "1295000050")] == [
+        433_020_000, 430_000_000, 1_294_000_000, 1_294_000_000, 1_294_000_000, 1_294_500_000, 1_295_000_050]
+    for t in ("", "abc", "7012.5", "50.313", "143.999", "146,5,0", "-144.3", "144.300 GHz", "1301", "144.300 kHz", "1.2.3.4"):
+        assert parse_freq(t) is None, t
     assert jround(2.5) == 3 and jround(-2.5) == -2
     assert all(mx in W_BUTTONS for m in MODELS.values() for mx in m.values())
     for key, pair in TEXTS.items():
@@ -2243,6 +2984,12 @@ def selftest():
     assert "50 W" in app.pwr_lbl.cget("text"), app.pwr_lbl.cget("text")
     assert [b.cget("text") for b in app.w_btns[:4]] == ["5W", "10W", "20W", "50W"]
 
+    # つないだだけでは周波数もモードも送らない
+    assert not fake.log and app.fil == 1
+    wait_until(lambda: str(app.stack_btns[1, 0].cget("bg")) == GREEN, 3, "stack after connect")
+    selftest_mode_freq(app, fake, wait_until)
+    selftest_stacks(app, fake, wait_until)
+    selftest_stack_end(app)
     # つまみ: 5 目盛り（100 Hz）
     app.on_knob(5)
     app.flush()
@@ -2423,13 +3170,18 @@ def selftest():
     # 本体のロック → つまみが止まる
     fake.lock = 1
     wait_until(lambda: app.locked and not app.knob.enabled, 3, "lock")
+    app.freq_edit_open("tx")   # ロック中は入力欄を開かない
+    assert not app.freq_editing
+    fake.lock = 0
+    wait_until(lambda: not app.locked, 3, "unlock")
+    app.freq_edit_open("tx")   # 入力の途中で切断したら閉じる（下の disconnect のあとで確かめる）
     # 言語
     app.toggle_lang()
     assert app.title().startswith("CW Simple IC-9700") and app.conn_btn.cget("text") == "Disconnect"
     app.toggle_lang()
     app.disconnect()
     wait_until(lambda: fake.closed and app.pending == 0, 3, "disconnect")
-    assert app.freq_lbl.cget("text") == "--.---.--- Hz"
+    assert app.freq_lbl.cget("text") == "--.---.--- Hz" and not app.freq_editing
     assert app.power_btn.cget("text") == TEXTS["power_on"][0]
     # 電源を入れる（切れている本体）→ 立ち上がったら接続
     fake = FakeIC9700()
