@@ -29,6 +29,7 @@ It is the IC-9700 sibling of [CW Simple FTDX10](https://github.com/nqf18003/cw-s
 - **RF power**: a slider (% and W) plus W buttons. Choose the maximum output under "Model" (50 W / 20 W (IC-9700S) / 100 W (export version));
   the W values follow the maximum output of each band (144 / 430 / 1200 MHz).
 - **Filter**: filter width (WIDTH).
+- **Use together with WSJT-X (FT8)**: with rigctld, which comes with WSJT-X, both WSJT-X and this program can use the radio at the same time (see "Use together with WSJT-X" below).
 - **Relay for logging software**: with com0com (virtual COM ports), a logger such as CTESTWIN can use the same radio through this program (see below).
 
 For modes other than CW / CW-R, use the band stack buttons or the radio itself (the program is kept minimal on purpose).
@@ -64,6 +65,35 @@ For modes other than CW / CW-R, use the band stack buttons or the radio itself (
 - After choosing a stack on the radio's screen, press "Reload" to match the display (changes not yet written are discarded).
 - If you turn the radio off with its own power switch, the last change is not written.
 
+## Use together with WSJT-X (optional)
+You can go back and forth between FT8 and CW without closing either program.
+**rigctld** (Hamlib), which comes with WSJT-X, holds the radio's COM port, and both WSJT-X and this program connect to rigctld.
+
+```
+IC-9700 ──USB── rigctld ──(inside the PC, 127.0.0.1:4533)──┬─ WSJT-X
+                                                           └─ this program
+```
+
+1. **Start rigctld first.** Close WSJT-X and this program, run the following in PowerShell, and leave the window open.
+   Change `COM9` to the lower-numbered COM port of your IC-9700 (`3081` is the number for the IC-9700).
+   If WSJT-X is installed elsewhere, change the path too.
+
+```powershell
+& "C:\WSJT\wsjtx\bin\rigctld-wsjtx.exe" -m 3081 -r COM9 -s 115200 -T 127.0.0.1 -t 4533
+```
+
+2. **This program**: choose **rigctld 4533** near the end of the "COM port" list and press "Connect".
+   A running rigctld is listed with its port number, like "rigctld 4533  (running)". If it is not there, press "Refresh", or choose "Enter a rigctld port…" and type the `-t` number.
+3. **WSJT-X**: in Settings → Radio, set Rig to **Hamlib NET rigctl**, Network Server to `127.0.0.1:4533`, and PTT Method to CAT (only once).
+
+- Turn RIT off for FT8. Otherwise your receive frequency is shifted.
+- Change the frequency or mode in one program at a time. If both change it, the last one wins.
+- The knob may respond a little late while WSJT-X is talking to the radio.
+- When you press "Power ON" via rigctld, the program first checks that the radio is off, then **closes rigctld for a moment**, sends "power on" straight to the radio, and reopens rigctld with the same settings once the radio has started (the black window closes and reopens minimized). It takes about 10–20 seconds until it is connected.
+  If WSJT-X shows an error at that time, press "Retry" after the radio is on. If the radio is already on, rigctld is not closed.
+- `-t 4533` is the rigctld port number. It differs from the FTDX10's 4532 so that CW Simple FTDX10 can be used at the same time. If you use another number, set the same one in this program and WSJT-X.
+- `-T 127.0.0.1` keeps other computers from connecting to rigctld. Do not remove it.
+
 ## Relay for logging software (optional)
 A COM port can be opened by only one program, so to use a logger (such as CTESTWIN) at the same time,
 this program sits in between and passes the logger's commands to the radio.
@@ -94,7 +124,7 @@ IC-9700 ──USB── this program ──COM22⇔COM23 (com0com)── logger
 
 ## Where data goes
 - Settings (COM port, baud rate, language, model, relay) are saved in `cw_simple_ic9700_settings.json` next to the exe.
-- The program talks only to the radio over USB (and to the virtual COM port when relaying). Nothing is sent to the internet.
+- The program talks only to the radio over USB (and to the virtual COM port when relaying, or to rigctld on the same PC when "rigctld" is chosen). Nothing is sent to the internet.
 
 ## Run from source / build the exe
 Python 3 is required.
